@@ -1,0 +1,22 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+release/
+
+# Local test media, databases, logs & backups
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.log
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+AI*.rtf
+.vscode/
+.idea/
