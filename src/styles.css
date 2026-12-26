@@ -1100,8 +1100,10 @@ input.switch:checked::after {
 }
 
 .list-name > span:first-child {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .watched-tag {
@@ -1124,6 +1126,9 @@ input.switch:checked::after {
   display: flex;
   gap: 4px;
   align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .mini-tag {
@@ -4424,6 +4429,7 @@ button.wall-staged-btn {
 
 .virtual-list-row {
   font-size: 13px;
+  overflow: hidden;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
   transition: background 0.14s ease;
