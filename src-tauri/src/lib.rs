@@ -3,6 +3,7 @@ mod diagnostics;
 mod files;
 mod library;
 mod media;
+mod migration_zip;
 mod mpv_ffi;
 mod player;
 mod scraper;
@@ -1896,6 +1897,43 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
+fn extract_migration_assets(src_zip: &Path, staging: &Path, app_data: &Path) -> Result<usize, String> {
+    migration_zip::extract_zip_archive(src_zip, staging)?;
+    let mut total_files = 0usize;
+    for sub in ["covers", "actors", "screenshots", "thumbs", "scraper_cache"] {
+        let from = staging.join(sub);
+        if from.is_dir() {
+            total_files += copy_dir_recursive(&from, &app_data.join(sub))?;
+        }
+    }
+    Ok(total_files)
+}
+
+fn import_migration_db(
+    db: &mut Database,
+    staging: &Path,
+    app_data: &Path,
+    copied_assets: usize,
+) -> Result<String, String> {
+    let imported_db_path = staging.join("weakplayer.db");
+    if !imported_db_path.is_file() {
+        return Ok(format!("已同步 {copied_assets} 个封面/头像/截图文件（压缩包中未包含数据库）"));
+    }
+    let imported = Database::open(&imported_db_path)?;
+    let json_dump = imported.export_backup_json()?;
+    let imported_shots = imported.list_screenshot_records()?;
+    drop(imported);
+
+    let text_summary = db.import_backup_json(&json_dump)?;
+    for s in imported_shots.into_values() {
+        let _ = db.record_screenshot(&s.path, &s.video_path, &s.video_title, s.video_time);
+    }
+    let reloc = db.relocate_portable_paths(app_data).unwrap_or(0);
+    Ok(format!(
+        "迁移包导入成功（同步 {copied_assets} 个资源文件，自动重定位 {reloc} 条路径）：{text_summary}"
+    ))
+}
+
 #[tauri::command]
 async fn export_migration_zip(
     app: AppHandle,
@@ -1928,44 +1966,7 @@ async fn export_migration_zip(
             return Err("数据目录为空，暂无可导出内容".into());
         }
 
-        #[cfg(not(windows))]
-        {
-            let mut cmd = std::process::Command::new("/usr/bin/zip");
-            cmd.current_dir(&app_data)
-                .arg("-r")
-                .arg("-q")
-                .arg(&target)
-                .args(&existing);
-            let status = cmd
-                .status()
-                .map_err(|e| format!("无法调用系统 zip 工具：{e}"))?;
-            if !status.success() {
-                return Err("打包迁移压缩包失败".into());
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let ps_escape = |s: &str| s.replace('\'', "''");
-            let paths_expr = existing
-                .iter()
-                .map(|name| format!("'{}'", ps_escape(name)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let script = format!(
-                "Compress-Archive -Path @({paths_expr}) -DestinationPath '{}' -Force",
-                ps_escape(&target.to_string_lossy())
-            );
-            let status = std::process::Command::new("powershell")
-                .current_dir(&app_data)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .creation_flags(0x0800_0000)
-                .status()
-                .map_err(|e| format!("无法调用 PowerShell 打包工具：{e}"))?;
-            if !status.success() {
-                return Err("打包迁移压缩包失败".into());
-            }
-        }
+        migration_zip::create_zip_archive(&app_data, &existing, &target)?;
         let bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
         let mb = bytes as f64 / (1024.0 * 1024.0);
         Ok(format!(
@@ -1988,82 +1989,28 @@ async fn import_migration_zip(
         return Err("迁移压缩包不存在".into());
     }
 
-    // 1. Extract into temp staging directory and copy portable asset directories
     let staging = std::env::temp_dir().join(format!("weakplayer-import-{}", db::now_ts()));
     let staging_clone = staging.clone();
     let app_data_clone = app_data.clone();
-    let copied_assets = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
-        std::fs::create_dir_all(&staging_clone).map_err(|e| e.to_string())?;
-        #[cfg(not(windows))]
-        {
-            let status = std::process::Command::new("/usr/bin/unzip")
-                .args(["-o", "-q"])
-                .arg(&src_zip)
-                .arg("-d")
-                .arg(&staging_clone)
-                .status()
-                .map_err(|e| format!("无法调用系统 unzip 工具：{e}"))?;
-            if !status.success() {
-                return Err("解压迁移压缩包失败，请确认文件未损坏".into());
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let ps_escape = |s: &str| s.replace('\'', "''");
-            let script = format!(
-                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                ps_escape(&src_zip.to_string_lossy()),
-                ps_escape(&staging_clone.to_string_lossy())
-            );
-            let status = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .creation_flags(0x0800_0000)
-                .status()
-                .map_err(|e| format!("无法调用 PowerShell 解压工具：{e}"))?;
-            if !status.success() {
-                return Err("解压迁移压缩包失败，请确认文件未损坏".into());
-            }
-        }
-        let mut total_files = 0usize;
-        for sub in ["covers", "actors", "screenshots", "thumbs", "scraper_cache"] {
-            let from = staging_clone.join(sub);
-            if from.is_dir() {
-                total_files += copy_dir_recursive(&from, &app_data_clone.join(sub))?;
-            }
-        }
-        Ok(total_files)
+    let copied_assets = tauri::async_runtime::spawn_blocking(move || {
+        extract_migration_assets(&src_zip, &staging_clone, &app_data_clone)
     })
     .await
-    .map_err(|e| format!("解压任务异常：{e}"))??;
-
-    // 2. Import SQLite contents cleanly into live DB & relocate all asset paths to this machine
-    let imported_db_path = staging.join("weakplayer.db");
-    let summary = if imported_db_path.is_file() {
-        let imported = Database::open(&imported_db_path)?;
-        let json_dump = imported.export_backup_json()?;
-        let imported_shots = imported.list_screenshot_records()?;
-        let imported_roots = imported.list_roots()?;
-        drop(imported);
-
-        let mut db = state.db.lock().unwrap();
-        // Ensure roots from source machine exist (harmless if offline until drive is mounted)
-        for r in imported_roots {
-            let _ = db.add_root(&r.path, Some(&r.name));
+    .map_err(|e| format!("解压任务异常：{e}"))?;
+    let copied_assets = match copied_assets {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
         }
-        let text_summary = db.import_backup_json(&json_dump)?;
-        for s in imported_shots.into_values() {
-            let _ = db.record_screenshot(&s.path, &s.video_path, &s.video_title, s.video_time);
-        }
-        let reloc = db.relocate_portable_paths(&app_data).unwrap_or(0);
-        format!(
-            "迁移包导入成功（同步 {copied_assets} 个资源文件，自动重定位 {reloc} 条路径）：{text_summary}"
-        )
-    } else {
-        format!("已同步 {copied_assets} 个封面/头像/截图文件（压缩包中未包含数据库）")
     };
 
+    let result = {
+        let mut db = state.db.lock().unwrap();
+        import_migration_db(&mut db, &staging, &app_data, copied_assets)
+    };
     let _ = std::fs::remove_dir_all(&staging);
+    let summary = result?;
 
     let cfg = state.db.lock().unwrap().load_config();
     *state.config.lock().unwrap() = cfg.clone();
@@ -3137,7 +3084,7 @@ pub fn run() {
                 }
                 if let Ok(mut players) = state.players.try_lock() {
                     players.clear();
-                }
+                };
                 #[cfg(target_os = "macos")]
                 if let Ok(mut views) = state.window_views.try_lock() {
                     for (_, h) in views.drain() {
@@ -3146,4 +3093,40 @@ pub fn run() {
                 };
             }
         });
+}
+
+#[cfg(test)]
+mod migration_import_tests {
+    use super::*;
+
+    #[test]
+    fn imports_mac_migration_zip_end_to_end() {
+        let Some(zip) = std::env::var_os("WEAKPLAYER_MIGRATION_ZIP") else {
+            return;
+        };
+        let zip = Path::new(&zip);
+        let root = std::env::temp_dir().join("weakplayer-import-e2e");
+        let _ = std::fs::remove_dir_all(&root);
+        let staging = root.join("staging");
+        let app_data = root.join("app_data");
+        std::fs::create_dir_all(&app_data).unwrap();
+
+        let copied = extract_migration_assets(zip, &staging, &app_data).expect("extract");
+        let mut db = Database::open(&app_data.join("weakplayer.db")).expect("open live db");
+        let summary = import_migration_db(&mut db, &staging, &app_data, copied).expect("import");
+        println!("{summary}");
+
+        assert!(!db.list_videos().unwrap().is_empty());
+        let metas = db.list_metadata().unwrap();
+        let local_covers = metas
+            .iter()
+            .filter_map(|m| m.cover_path.as_deref())
+            .filter(|p| Path::new(p).starts_with(&app_data) && Path::new(p).is_file())
+            .count();
+        println!("covers relocated to this machine: {local_covers}");
+        assert!(local_covers > 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

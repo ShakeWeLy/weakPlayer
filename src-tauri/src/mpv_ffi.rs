@@ -134,6 +134,7 @@ pub fn find_libmpv(configured: Option<&str>) -> Option<PathBuf> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("bin"));
             dirs.push(dir.to_path_buf());
             dirs.push(dir.join("../Frameworks"));
             dirs.push(dir.join("../Resources"));

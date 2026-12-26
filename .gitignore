@@ -2,7 +2,9 @@
 node_modules/
 dist/
 src-tauri/target/
+src-tauri/bundle-deps/
 src-tauri/gen/
+scripts/.cache/
 release/
 
 # Local test media, databases, logs & backups

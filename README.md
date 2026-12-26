@@ -53,6 +53,18 @@ npm run tauri dev      # 开发调试
 npm run tauri build    # 构建应用
 ```
 
+### Windows 安装包（内置 libmpv / ffmpeg）
+
+```bash
+FFMPEG_DIR="C:/path/to/ffmpeg/bin" npm run tauri build
+```
+
+打包前会自动执行 `scripts/prepare-windows-bundle-deps.mjs`，把 `libmpv-2.dll`（来自 [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) 的 `mpv-dev-x86_64-*.7z`）以及 `ffmpeg.exe`、`ffprobe.exe` 及其 DLL 放进 `src-tauri/bundle-deps/win64/bin/`，安装后位于安装目录的 `bin\`，目标机器无需另装 mpv 或配置 PATH。
+
+- `FFMPEG_DIR`：同时包含 `ffmpeg.exe` 与 `ffprobe.exe` 的目录（不设置时从 PATH 中查找）。
+- `MPV_DEV_ARCHIVE`：本地已下载的 `mpv-dev-x86_64-*.7z` 路径（GitHub 下载不稳定时使用）。
+- 已准备好的 `bundle-deps/` 会被复用；要更换版本时删除该目录后重新打包。
+
 ### macOS 零依赖独立打包
 
 ```bash

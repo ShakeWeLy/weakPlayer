@@ -255,6 +255,7 @@ pub fn find_binary(name: &str, configured: Option<&str>) -> Option<PathBuf> {
             dirs.push(dir.join("../Resources/bin"));
             dirs.push(dir.join("../Resources"));
             dirs.push(dir.join("../Frameworks"));
+            dirs.push(dir.join("bin"));
             dirs.push(dir.to_path_buf());
         }
     }

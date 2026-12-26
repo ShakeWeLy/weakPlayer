@@ -1,0 +1,10 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/prepare-windows-bundle-deps.mjs"
+  },
+  "bundle": {
+    "resources": {
+      "bundle-deps/win64/bin/": "bin/"
+    }
+  }
+}
