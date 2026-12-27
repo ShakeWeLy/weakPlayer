@@ -1706,6 +1706,9 @@ export default function App() {
       });
       setScrapeProgress(summary);
     } catch (e) {
+      setScrapeProgress((prev) =>
+        prev ? { ...prev, running: false, finished: true, currentLabel: String(e) } : prev,
+      );
       showError(e);
     }
   };

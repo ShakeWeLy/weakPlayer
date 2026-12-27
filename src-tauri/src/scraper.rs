@@ -431,11 +431,16 @@ where
     apply_common_args(&mut cmd, config, covers_dir, actors_dir, cache_dir, force_refresh);
     cmd.arg("--batch-stdin");
 
+    // Never pipe stderr unread (the OS buffer fills after ~20-40 videos and deadlocks); a file keeps it diagnosable.
+    let stderr_log = cache_dir.join("batch-stderr.log");
+    let stderr_target = std::fs::File::create(&stderr_log)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        // Important: never leave stderr piped unread (OS pipe buffer fills after ~20-40 videos and deadlocks!)
-        .stderr(Stdio::null())
+        .stderr(stderr_target)
         .spawn()
         .map_err(|e| format!("无法启动批量刮削进程：{e}"))?;
 
@@ -456,19 +461,28 @@ where
     }
 
     let mut cancelled = false;
+    let mut received = 0usize;
     if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stdout);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
             if cancel_flag.load(Ordering::SeqCst) {
                 cancelled = true;
                 let _ = child.kill();
                 break;
             }
+            let line = String::from_utf8_lossy(&buf);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Ok(env) = serde_json::from_str::<RawEnvelope>(trimmed) {
+                received += 1;
                 let video_path = env.id.clone().unwrap_or_default();
                 let err_type = env.error_type.clone();
                 let keep_going = match envelope_to_metadata(&video_path, env) {
@@ -494,7 +508,27 @@ where
         }
     }
 
-    let _ = child.wait();
+    let status = child.wait();
+    if !cancelled && !status.as_ref().is_ok_and(|s| s.success()) {
+        let stderr_text = std::fs::read(&stderr_log)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let tail: Vec<&str> = stderr_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let tail = tail[tail.len().saturating_sub(8)..].join("\n");
+        crate::diagnostics::push(
+            "error",
+            "scraper",
+            format!("批量刮削引擎异常退出（{status:?}），已收到 {received} 条结果：\n{tail}"),
+        );
+        if received == 0 {
+            let reason = tail.lines().last().unwrap_or("未知错误");
+            return Err(format!("刮削引擎异常退出：{reason}（详见「设置 → 诊断日志」）"));
+        }
+    }
     Ok(cancelled)
 }
 

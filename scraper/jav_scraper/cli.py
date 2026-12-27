@@ -279,7 +279,17 @@ async def _run_batch(
     return 0
 
 
+def _force_utf8_stdio() -> None:
+    # Frozen (PyInstaller) builds ignore PYTHONIOENCODING and default to the ANSI
+    # code page on Windows (e.g. GBK), but the host app parses stdout as UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _force_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
 
