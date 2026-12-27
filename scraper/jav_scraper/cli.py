@@ -199,7 +199,13 @@ async def _run_batch(
     jobs: list[tuple[str, str]] = []
     for idx, line in enumerate(raw_lines):
         if line.startswith("{"):
-            obj = json.loads(line)
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logging.getLogger("jav_scraper.cli").warning(
+                    "Skipping malformed batch line %d: %s", idx, exc
+                )
+                continue
             job_id = str(obj.get("id", idx))
             raw_input = str(obj.get("input") or obj.get("number") or obj.get("path") or "")
             jobs.append((job_id, raw_input))
@@ -282,7 +288,7 @@ async def _run_batch(
 def _force_utf8_stdio() -> None:
     # Frozen (PyInstaller) builds ignore PYTHONIOENCODING and default to the ANSI
     # code page on Windows (e.g. GBK), but the host app parses stdout as UTF-8.
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(encoding="utf-8")
