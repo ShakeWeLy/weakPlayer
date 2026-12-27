@@ -145,6 +145,13 @@ fn actors_dir(app: &AppHandle) -> PathBuf {
         .join("actors")
 }
 
+fn previews_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("previews")
+}
+
 fn scraper_cache_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
@@ -1284,13 +1291,14 @@ async fn scrape_video_metadata(
 
     let cdir = covers_dir(&app);
     let adir = actors_dir(&app);
+    let pdir = previews_dir(&app);
     let cache_dir = scraper_cache_dir(&app);
     let vp = video_path.clone();
     let force = force_refresh.unwrap_or(false);
     let cfg_for_job = cfg.clone();
 
     let meta = tauri::async_runtime::spawn_blocking(move || {
-        scraper::scrape_single(&cfg_for_job, &vp, &query, &cdir, &adir, &cache_dir, force)
+        scraper::scrape_single(&cfg_for_job, &vp, &query, &cdir, &adir, &pdir, &cache_dir, force)
     })
     .await
     .map_err(|e| format!("刮削任务异常：{e}"))??;
@@ -1446,6 +1454,7 @@ async fn scrape_videos_batch(
     let app_h = app.clone();
     let cdir = covers_dir(&app);
     let adir = actors_dir(&app);
+    let pdir = previews_dir(&app);
     let cache_dir = scraper_cache_dir(&app);
     let cancel_flag = state.scrape_cancel.clone();
     let mode_for_job = resolved_mode.clone();
@@ -1464,6 +1473,7 @@ async fn scrape_videos_batch(
             &jobs,
             &cdir,
             &adir,
+            &pdir,
             &cache_dir,
             bypass_cache,
             &cancel_flag,
@@ -1878,35 +1888,57 @@ fn open_data_dir(app: AppHandle) -> Result<(), String> {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+/// Incrementally copy files from `src` into `dst`, skipping files that already exist locally
+/// with non-zero size (unless the incoming file is strictly newer and differs in size).
+/// Returns `(copied, skipped)`.
+fn copy_dir_incremental(src: &Path, dst: &Path) -> Result<(usize, usize), String> {
     if !src.is_dir() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     std::fs::create_dir_all(dst).map_err(|e| format!("无法创建目录 {}：{e}", dst.display()))?;
-    let mut count = 0usize;
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
     for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if from.is_dir() {
-            count += copy_dir_recursive(&from, &to)?;
+            let (c, s) = copy_dir_incremental(&from, &to)?;
+            copied += c;
+            skipped += s;
         } else if from.is_file() {
+            if let (Ok(src_meta), Ok(dst_meta)) = (std::fs::metadata(&from), std::fs::metadata(&to)) {
+                if dst_meta.is_file() && dst_meta.len() > 0 {
+                    let same_size = src_meta.len() == dst_meta.len();
+                    let src_newer = match (src_meta.modified(), dst_meta.modified()) {
+                        (Ok(sm), Ok(dm)) => sm > dm,
+                        _ => false,
+                    };
+                    if same_size || !src_newer {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
             std::fs::copy(&from, &to).map_err(|e| format!("复制 {} 失败：{e}", from.display()))?;
-            count += 1;
+            copied += 1;
         }
     }
-    Ok(count)
+    Ok((copied, skipped))
 }
 
-fn extract_migration_assets(src_zip: &Path, staging: &Path, app_data: &Path) -> Result<usize, String> {
+fn extract_migration_assets(src_zip: &Path, staging: &Path, app_data: &Path) -> Result<(usize, usize), String> {
     migration_zip::extract_zip_archive(src_zip, staging)?;
-    let mut total_files = 0usize;
-    for sub in ["covers", "actors", "screenshots", "thumbs", "scraper_cache"] {
+    let mut copied_total = 0usize;
+    let mut skipped_total = 0usize;
+    for sub in ["covers", "actors", "previews", "screenshots", "thumbs", "scraper_cache"] {
         let from = staging.join(sub);
         if from.is_dir() {
-            total_files += copy_dir_recursive(&from, &app_data.join(sub))?;
+            let (c, s) = copy_dir_incremental(&from, &app_data.join(sub))?;
+            copied_total += c;
+            skipped_total += s;
         }
     }
-    Ok(total_files)
+    Ok((copied_total, skipped_total))
 }
 
 fn import_migration_db(
@@ -1914,10 +1946,13 @@ fn import_migration_db(
     staging: &Path,
     app_data: &Path,
     copied_assets: usize,
+    skipped_assets: usize,
 ) -> Result<String, String> {
     let imported_db_path = staging.join("weakplayer.db");
     if !imported_db_path.is_file() {
-        return Ok(format!("已同步 {copied_assets} 个封面/头像/截图文件（压缩包中未包含数据库）"));
+        return Ok(format!(
+            "增量导入资源完成：新增/更新 {copied_assets} 个文件，跳过本地已有 {skipped_assets} 个（压缩包中未包含数据库）"
+        ));
     }
     let imported = Database::open(&imported_db_path)?;
     let json_dump = imported.export_backup_json()?;
@@ -1930,7 +1965,7 @@ fn import_migration_db(
     }
     let reloc = db.relocate_portable_paths(app_data).unwrap_or(0);
     Ok(format!(
-        "迁移包导入成功（同步 {copied_assets} 个资源文件，自动重定位 {reloc} 条路径）：{text_summary}"
+        "增量合并导入成功（新增/更新 {copied_assets} 个资源，跳过本地已有 {skipped_assets} 个，自动重定位 {reloc} 条路径）：{text_summary}"
     ))
 }
 
@@ -1954,6 +1989,7 @@ async fn export_migration_zip(
             "weakplayer.db",
             "covers",
             "actors",
+            "previews",
             "screenshots",
             "thumbs",
             "scraper_cache",
@@ -1970,7 +2006,7 @@ async fn export_migration_zip(
         let bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
         let mb = bytes as f64 / (1024.0 * 1024.0);
         Ok(format!(
-            "已导出完整迁移包（{mb:.1} MB，含数据库、封面、演员头像与截图）"
+            "已导出完整迁移包（{mb:.1} MB，含数据库、封面、演员头像、预览图与截图）"
         ))
     })
     .await
@@ -1992,13 +2028,13 @@ async fn import_migration_zip(
     let staging = std::env::temp_dir().join(format!("weakplayer-import-{}", db::now_ts()));
     let staging_clone = staging.clone();
     let app_data_clone = app_data.clone();
-    let copied_assets = tauri::async_runtime::spawn_blocking(move || {
+    let extracted = tauri::async_runtime::spawn_blocking(move || {
         extract_migration_assets(&src_zip, &staging_clone, &app_data_clone)
     })
     .await
     .map_err(|e| format!("解压任务异常：{e}"))?;
-    let copied_assets = match copied_assets {
-        Ok(n) => n,
+    let (copied_assets, skipped_assets) = match extracted {
+        Ok(counts) => counts,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
@@ -2007,7 +2043,7 @@ async fn import_migration_zip(
 
     let result = {
         let mut db = state.db.lock().unwrap();
-        import_migration_db(&mut db, &staging, &app_data, copied_assets)
+        import_migration_db(&mut db, &staging, &app_data, copied_assets, skipped_assets)
     };
     let _ = std::fs::remove_dir_all(&staging);
     let summary = result?;
@@ -3111,9 +3147,9 @@ mod migration_import_tests {
         let app_data = root.join("app_data");
         std::fs::create_dir_all(&app_data).unwrap();
 
-        let copied = extract_migration_assets(zip, &staging, &app_data).expect("extract");
+        let (copied, skipped) = extract_migration_assets(zip, &staging, &app_data).expect("extract");
         let mut db = Database::open(&app_data.join("weakplayer.db")).expect("open live db");
-        let summary = import_migration_db(&mut db, &staging, &app_data, copied).expect("import");
+        let summary = import_migration_db(&mut db, &staging, &app_data, copied, skipped).expect("import");
         println!("{summary}");
 
         assert!(!db.list_videos().unwrap().is_empty());

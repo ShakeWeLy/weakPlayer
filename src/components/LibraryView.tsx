@@ -11,6 +11,7 @@ import {
   isVirtualMoved,
   progressPercent,
   resolutionBadge,
+  resolveMediaSrc,
 } from "../format";
 import Icon from "../icons";
 import MetadataBatchButton from "./MetadataBatchButton";
@@ -859,7 +860,9 @@ export default function LibraryView({
                     const res = resolutionBadge(v.width, v.height);
                     const isPreview = isPreviewVideo(v);
                     const meta = isPreview ? undefined : metadataMap.get(v.path);
-                    const previewList = meta?.previewPics ?? [];
+                    const previewList = (meta?.previewPics ?? [])
+                      .map((p) => resolveMediaSrc(p))
+                      .filter((p): p is string => Boolean(p));
                     const isHoveringThis = hoverState?.path === v.path && previewList.length > 1;
                     const activeHoverPic = isHoveringThis
                       ? previewList[hoverState.idx % previewList.length]

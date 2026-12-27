@@ -54,10 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--download-cover", metavar="PATH", help="Download cover image to file or directory")
     parser.add_argument("--download-poster", metavar="PATH", help="Download vertical poster image to file or directory")
     parser.add_argument("--download-actors", metavar="DIR", help="Download actor headshots into directory")
+    parser.add_argument("--download-previews", metavar="DIR", help="Download preview still images into directory")
+    parser.add_argument("--max-previews", type=int, default=12, help="Max preview images to download per movie (default: 12)")
     parser.add_argument(
         "--json-envelope",
         action="store_true",
-        help="Wrap single result in {ok, data, local_cover, local_poster, local_actors_photo} envelope",
+        help="Wrap single result in {ok, data, local_cover, local_poster, local_actors_photo, local_preview_pics} envelope",
     )
     parser.add_argument(
         "--batch-stdin",
@@ -114,10 +116,11 @@ async def _download_assets(
     scraper: AsyncJavScraper,
     movie: MovieInfo,
     args: argparse.Namespace,
-) -> tuple[str | None, str | None, dict[str, str]]:
+) -> tuple[str | None, str | None, dict[str, str], list[str]]:
     local_cover: str | None = None
     local_poster: str | None = None
     local_actors: dict[str, str] = {}
+    local_previews: list[str] = []
 
     if args.download_cover and movie.cover:
         try:
@@ -139,7 +142,17 @@ async def _download_assets(
         except Exception as exc:
             logging.getLogger("jav_scraper.cli").warning("Actor photo download failed: %s", exc)
 
-    return local_cover, local_poster, local_actors
+    if args.download_previews and movie.preview_pics:
+        try:
+            local_previews = await scraper.download_preview_pics(
+                movie,
+                args.download_previews,
+                max_count=args.max_previews,
+            )
+        except Exception as exc:
+            logging.getLogger("jav_scraper.cli").warning("Preview pics download failed: %s", exc)
+
+    return local_cover, local_poster, local_actors, local_previews
 
 
 async def _run_single(
@@ -154,7 +167,9 @@ async def _run_single(
                 sites=selected_sites,
                 use_cache=not args.no_cache,
             )
-            local_cover, local_poster, local_actors = await _download_assets(scraper, movie, args)
+            local_cover, local_poster, local_actors, local_previews = await _download_assets(
+                scraper, movie, args
+            )
         except JavScraperError as exc:
             if args.json_envelope:
                 payload = {
@@ -177,6 +192,7 @@ async def _run_single(
             "local_cover": local_cover,
             "local_poster": local_poster,
             "local_actors_photo": local_actors,
+            "local_preview_pics": local_previews,
         }
         print(json.dumps(payload, ensure_ascii=False))
         return 0
@@ -218,10 +234,10 @@ async def _run_batch(
     # Limit concurrent unique-number scrapes to stay polite across target sites
     job_sem = asyncio.Semaphore(4)
     print_lock = asyncio.Lock()
-    inflight: dict[str, asyncio.Future[tuple[MovieInfo, str | None, str | None, dict[str, str]]]] = {}
+    inflight: dict[str, asyncio.Future[tuple[MovieInfo, str | None, str | None, dict[str, str], list[str]]]] = {}
 
     async with AsyncJavScraper(config=cfg) as scraper:
-        async def _scrape_and_download(raw_input: str) -> tuple[MovieInfo, str | None, str | None, dict[str, str]]:
+        async def _scrape_and_download(raw_input: str) -> tuple[MovieInfo, str | None, str | None, dict[str, str], list[str]]:
             async with job_sem:
                 # Per-item deadline prevents any single stalled site from hanging the whole batch
                 movie = await asyncio.wait_for(
@@ -232,11 +248,11 @@ async def _run_batch(
                     ),
                     timeout=max(30.0, cfg.timeout * 2.5),
                 )
-                local_cover, local_poster, local_actors = await asyncio.wait_for(
+                local_cover, local_poster, local_actors, local_previews = await asyncio.wait_for(
                     _download_assets(scraper, movie, args),
-                    timeout=25.0,
+                    timeout=40.0,
                 )
-                return movie, local_cover, local_poster, local_actors
+                return movie, local_cover, local_poster, local_actors, local_previews
 
         async def _process(job_id: str, raw_input: str) -> None:
             try:
@@ -258,7 +274,7 @@ async def _run_batch(
                 inflight[parsed_num] = fut
 
             try:
-                movie, local_cover, local_poster, local_actors = await fut
+                movie, local_cover, local_poster, local_actors, local_previews = await fut
                 record = {
                     "id": job_id,
                     "ok": True,
@@ -269,6 +285,7 @@ async def _run_batch(
                     "local_cover": local_cover,
                     "local_poster": local_poster,
                     "local_actors_photo": local_actors,
+                    "local_preview_pics": local_previews,
                 }
             except Exception as exc:
                 record = {

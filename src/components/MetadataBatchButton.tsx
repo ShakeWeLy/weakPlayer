@@ -18,12 +18,15 @@ function isMetadataIncomplete(meta: VideoMetadata | undefined): boolean {
   const hasPlot = Boolean(meta.plot?.trim());
   const hasActors = meta.actors.length > 0;
   const hasTitle = Boolean(meta.title?.trim());
-  return !hasCover || !hasPlot || !hasActors || !hasTitle;
+  const hasUncachedPreviews =
+    meta.previewPics.length > 0 &&
+    meta.previewPics.every((p) => p.startsWith("http://") || p.startsWith("https://"));
+  return !hasCover || !hasPlot || !hasActors || !hasTitle || hasUncachedPreviews;
 }
 
 const MODE_DESCRIPTIONS: Record<ScrapeBatchMode, string> = {
   missing: "默认补缺模式：仅抓取从未刮削过的正片（自动跳过 <10 分钟预览短片），优先复用本地缓存。",
-  incomplete: "自动找出缺封面、缺剧情或无演员的正片重新补齐（只增不减安全合并，不丢旧数据）。",
+  incomplete: "自动找出缺封面、缺剧情、无演员或预览图尚未缓存到本地的正片重新补齐（只增不减安全合并，不丢旧数据）。",
   merge_refresh: "绕过缓存重抓当前列表全部正片，仅补充/更新非空字段，保留已有旧数据不退化。",
   overwrite: "绕过缓存以最新结果完整覆盖旧元数据（适合换代理或换站点后修正错配）。",
 };

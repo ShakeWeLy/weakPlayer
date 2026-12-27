@@ -440,8 +440,8 @@ export default function SettingsModal({
 
                 <div className="setting-row">
                   <div>
-                    <strong>一键完整迁移包（.zip，推荐换机使用）</strong>
-                    <small>完整打包数据库、高清封面、演员头像、便携截图与刮削缓存，导入另一台电脑自动修正路径</small>
+                    <strong>一键完整迁移包（.zip，支持增量合并导入）</strong>
+                    <small>打包数据库、高清封面、演员头像、官方预览图、便携截图与缓存；导入时智能增量合并，不覆盖本地已有资源、更新评价与系统路径</small>
                   </div>
                   <div className="row-ops">
                     <button className="small primary" disabled={busyExport} onClick={() => void handleExportMigrationZip()}>

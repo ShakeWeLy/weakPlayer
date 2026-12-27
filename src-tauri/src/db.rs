@@ -2142,8 +2142,16 @@ impl Database {
                     changed = true;
                 }
             }
+            let mut new_previews = m.preview_pics.clone();
+            for pic in &mut new_previews {
+                if let Some(relocated) = resolve_in_subdir(pic, &["previews"]) {
+                    *pic = relocated;
+                    changed = true;
+                }
+            }
             if changed {
                 m.actors_photo = new_photos;
+                m.preview_pics = new_previews;
                 let _ = self.upsert_metadata_with_mode(&m, true);
                 updated += 1;
             }
@@ -2236,8 +2244,46 @@ impl Database {
         let mut restored_fav_actors = 0usize;
 
         if let Some(cfg_val) = val.get("config") {
-            if let Ok(cfg) = serde_json::from_value::<AppConfig>(cfg_val.clone()) {
-                let _ = self.save_config(&cfg);
+            if let Ok(imported_cfg) = serde_json::from_value::<AppConfig>(cfg_val.clone()) {
+                // Smart incremental config merge: keep local OS-specific paths & proxy/cookie if already configured
+                let local_cfg = self.load_config();
+                let mut merged = imported_cfg;
+                if local_cfg.libmpv_path.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    merged.libmpv_path = local_cfg.libmpv_path;
+                } else {
+                    merged.libmpv_path = None;
+                }
+                if local_cfg.ffmpeg_path.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    merged.ffmpeg_path = local_cfg.ffmpeg_path;
+                } else {
+                    merged.ffmpeg_path = None;
+                }
+                if local_cfg.screenshot_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    merged.screenshot_dir = local_cfg.screenshot_dir;
+                } else {
+                    merged.screenshot_dir = None;
+                }
+                if local_cfg.scraper_python_path.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    merged.scraper_python_path = local_cfg.scraper_python_path;
+                } else {
+                    merged.scraper_python_path = None;
+                }
+                if local_cfg.scraper_project_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    merged.scraper_project_dir = local_cfg.scraper_project_dir;
+                } else {
+                    merged.scraper_project_dir = None;
+                }
+                if local_cfg.scraper_proxy.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && merged.scraper_proxy.as_deref().is_none_or(|s| s.trim().is_empty())
+                {
+                    merged.scraper_proxy = local_cfg.scraper_proxy;
+                }
+                if local_cfg.scraper_javdb_cookie.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && merged.scraper_javdb_cookie.as_deref().is_none_or(|s| s.trim().is_empty())
+                {
+                    merged.scraper_javdb_cookie = local_cfg.scraper_javdb_cookie;
+                }
+                let _ = self.save_config(&merged);
             }
         }
         // Restore media roots even if offline on the new machine, building old_id -> new_id map
@@ -2265,6 +2311,12 @@ impl Database {
                         |row| row.get::<_, i64>(0),
                     ) {
                         root_id_map.insert(root.id, new_id);
+                        if !root.group_label.trim().is_empty() {
+                            let _ = self.conn.execute(
+                                "UPDATE media_roots SET group_label = ?1 WHERE id = ?2 AND COALESCE(group_label, '') = ''",
+                                params![root.group_label.trim(), new_id],
+                            );
+                        }
                     }
                 }
             }
@@ -2297,8 +2349,20 @@ impl Database {
             }
         }
         if let Some(revs) = val.get("reviews").and_then(|v| v.as_array()) {
+            let existing_rev_ts: HashMap<String, i64> = self
+                .list_reviews()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.video_path, r.updated_at))
+                .collect();
             for r in revs {
                 if let Ok(rev) = serde_json::from_value::<VideoReview>(r.clone()) {
+                    // Incremental review merge: keep whichever version was updated more recently
+                    if let Some(&local_ts) = existing_rev_ts.get(&rev.video_path) {
+                        if local_ts > rev.updated_at {
+                            continue;
+                        }
+                    }
                     if self.upsert_review(&rev).is_ok() {
                         restored_reviews += 1;
                     }
@@ -2411,7 +2475,10 @@ impl Database {
                                 watch_later = MAX(videos.watch_later, excluded.watch_later),
                                 virtual_root_id = COALESCE(excluded.virtual_root_id, videos.virtual_root_id),
                                 virtual_dir = COALESCE(excluded.virtual_dir, videos.virtual_dir),
-                                last_played_at = COALESCE(videos.last_played_at, excluded.last_played_at),
+                                last_played_at = CASE
+                                    WHEN MAX(COALESCE(videos.last_played_at, 0), COALESCE(excluded.last_played_at, 0)) > 0
+                                    THEN MAX(COALESCE(videos.last_played_at, 0), COALESCE(excluded.last_played_at, 0))
+                                    ELSE NULL END,
                                 play_count = MAX(videos.play_count, excluded.play_count)",
                             params![
                                 item.path,
@@ -2852,6 +2919,18 @@ fn merge_opt_file(incoming: &mut Option<String>, existing: &Option<String>) {
     }
 }
 
+fn is_local_existing_file(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && Path::new(trimmed).is_file()
+}
+
+fn count_local_files(items: &[String]) -> usize {
+    items.iter().filter(|s| is_local_existing_file(s)).count()
+}
+
 fn merge_metadata_additive(incoming: &mut VideoMetadata, existing: &VideoMetadata) {
     if incoming.number.trim().is_empty() {
         incoming.number = existing.number.clone();
@@ -2885,11 +2964,23 @@ fn merge_metadata_additive(incoming: &mut VideoMetadata, existing: &VideoMetadat
     }
     if incoming.preview_pics.is_empty() && !existing.preview_pics.is_empty() {
         incoming.preview_pics = existing.preview_pics.clone();
+    } else if count_local_files(&incoming.preview_pics) < count_local_files(&existing.preview_pics) {
+        // Never downgrade locally cached preview stills back to uncached remote URLs
+        incoming.preview_pics = existing.preview_pics.clone();
     }
-    // Accumulate actor photos so downloaded avatars are never lost
+    // Accumulate actor photos so downloaded local avatars are never lost or downgraded
     for (actor, photo) in &existing.actors_photo {
-        if !incoming.actors_photo.contains_key(actor) && !photo.trim().is_empty() {
-            incoming.actors_photo.insert(actor.clone(), photo.clone());
+        if photo.trim().is_empty() {
+            continue;
+        }
+        match incoming.actors_photo.get(actor) {
+            None => {
+                incoming.actors_photo.insert(actor.clone(), photo.clone());
+            }
+            Some(inc) if !is_local_existing_file(inc) && is_local_existing_file(photo) => {
+                incoming.actors_photo.insert(actor.clone(), photo.clone());
+            }
+            _ => {}
         }
     }
     for (k, v) in &existing.field_sources {
@@ -2910,7 +3001,8 @@ fn merge_metadata_additive(incoming: &mut VideoMetadata, existing: &VideoMetadat
     incoming.uncensored = incoming.uncensored || existing.uncensored;
 }
 
-/// Returns true if a scraped metadata record is missing key fields (cover, plot, or actors).
+/// Returns true if a scraped metadata record is missing key fields (cover, plot, actors, title,
+/// or still has uncached remote preview URLs that haven't been downloaded locally yet).
 pub fn is_metadata_incomplete(meta: &VideoMetadata) -> bool {
     let has_cover = meta
         .cover_path
@@ -2925,7 +3017,8 @@ pub fn is_metadata_incomplete(meta: &VideoMetadata) -> bool {
         .title
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    !has_cover || !has_plot || !has_actors || !has_title
+    let has_uncached_previews = !meta.preview_pics.is_empty() && count_local_files(&meta.preview_pics) == 0;
+    !has_cover || !has_plot || !has_actors || !has_title || has_uncached_previews
 }
 
 fn map_metadata_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VideoMetadata> {
@@ -3307,5 +3400,103 @@ mod tests {
         assert!(db.list_watch_sessions().unwrap().is_empty());
         assert!(db.list_bookmarks(None).unwrap().is_empty());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn preview_caching_completeness_and_incremental_backup_merge() {
+        let dir = std::env::temp_dir().join(format!("weakplayer-inc-test-{}", now_ts()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cover_file = dir.join("SSIS-001_cover.jpg");
+        let preview_file = dir.join("SSIS-001_01.jpg");
+        std::fs::write(&cover_file, b"coverdata").unwrap();
+        std::fs::write(&preview_file, b"previewdata").unwrap();
+
+        let mut meta = VideoMetadata {
+            video_path: "/tmp/SSIS-001.mp4".into(),
+            number: "SSIS-001".into(),
+            title: Some("Test Title".into()),
+            origin_title: None,
+            cover_path: Some(cover_file.to_string_lossy().into_owned()),
+            poster_path: None,
+            cover_url: None,
+            plot: Some("Nice plot".into()),
+            actors: vec!["Actor A".into()],
+            actors_photo: HashMap::new(),
+            director: None,
+            studio: None,
+            publisher: None,
+            series: None,
+            genres: vec![],
+            runtime: None,
+            release_date: None,
+            score: None,
+            preview_pics: vec!["https://example.com/p1.jpg".into()],
+            preview_video: None,
+            magnet: None,
+            source: Some("javbus".into()),
+            uncensored: false,
+            url: None,
+            field_sources: HashMap::new(),
+            scraped_at: 100,
+        };
+        // Uncached remote preview URLs should be detected as incomplete
+        assert!(is_metadata_incomplete(&meta));
+
+        // Once cached locally, metadata becomes complete
+        let db_path = dir.join("live.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+        meta.preview_pics = vec![preview_file.to_string_lossy().into_owned()];
+        assert!(!is_metadata_incomplete(&meta));
+        db.upsert_metadata_with_mode(&meta, false).unwrap();
+
+        // Additive merge must never downgrade locally cached previews back to remote URLs
+        let mut remote_only = meta.clone();
+        remote_only.preview_pics = vec!["https://example.com/p1.jpg".into()];
+        let merged = db.upsert_metadata_with_mode(&remote_only, false).unwrap();
+        assert_eq!(merged.preview_pics, vec![preview_file.to_string_lossy().into_owned()]);
+
+        // Smart incremental backup import preserves local OS binary paths & newer local reviews
+        let mut local_cfg = db.load_config();
+        local_cfg.libmpv_path = Some("/opt/homebrew/lib/libmpv.2.dylib".into());
+        db.save_config(&local_cfg).unwrap();
+        db.upsert_review(&VideoReview {
+            video_path: "/tmp/SSIS-001.mp4".into(),
+            rating: Some(5.0),
+            short_review: "local newer".into(),
+            full_review: String::new(),
+            favorite_scenes: String::new(),
+            quotes: String::new(),
+            feelings: String::new(),
+            recommended: Some(true),
+            tags: String::new(),
+            updated_at: 9999,
+        })
+        .unwrap();
+
+        let incoming_backup = serde_json::json!({
+            "config": { "libmpvPath": "C:\\mpv\\libmpv-2.dll", "theme": "dark" },
+            "reviews": [{
+                "videoPath": "/tmp/SSIS-001.mp4",
+                "rating": 2.0,
+                "shortReview": "older backup review",
+                "fullReview": "",
+                "favoriteScenes": "",
+                "quotes": "",
+                "feelings": "",
+                "recommended": false,
+                "tags": "",
+                "updatedAt": 100
+            }]
+        })
+        .to_string();
+        db.import_backup_json(&incoming_backup).unwrap();
+
+        let after_cfg = db.load_config();
+        assert_eq!(after_cfg.libmpv_path.as_deref(), Some("/opt/homebrew/lib/libmpv.2.dylib"));
+        let revs = db.list_reviews().unwrap();
+        assert_eq!(revs[0].short_review, "local newer");
+        assert_eq!(revs[0].rating, Some(5.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,7 @@ import {
   parseTimestampTokens,
   progressPercent,
   resolutionBadge,
+  resolveMediaSrc,
 } from "../format";
 import Icon from "../icons";
 import type { MediaRoot, Playlist, ScreenshotItem, VideoBookmark, VideoItem, VideoMetadata, VideoReview } from "../types";
@@ -103,7 +104,9 @@ export default function VideoDetailModal({
   const [trailerError, setTrailerError] = useState(false);
   const [showSources, setShowSources] = useState(false);
 
-  const previewPics = metadata?.previewPics ?? [];
+  const previewPics = (metadata?.previewPics ?? [])
+    .map((p) => resolveMediaSrc(p))
+    .filter((p): p is string => Boolean(p));
 
   useEffect(() => {
     if (previewPicIdx === null || previewPics.length === 0) return;
@@ -427,15 +430,15 @@ export default function VideoDetailModal({
                   </div>
                 )}
 
-                {metadata.previewPics.length > 0 && (
+                {previewPics.length > 0 && (
                   <div className="cinema-preview-wrap">
                     <small className="cinema-subhead">
-                      官方预览图（{metadata.previewPics.length} 张 · 点击放大后可用 ← / → 切换）
+                      官方预览图（{previewPics.length} 张 · 点击放大后可用 ← / → 切换）
                     </small>
                     <div className="cinema-preview-strip">
-                      {metadata.previewPics.slice(0, 16).map((pic, i) => (
+                      {previewPics.slice(0, 16).map((pic, i) => (
                         <button
-                          key={pic}
+                          key={`${pic}-${i}`}
                           type="button"
                           className="cinema-preview-thumb"
                           onClick={() => setPreviewPicIdx(i)}

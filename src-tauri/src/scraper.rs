@@ -76,6 +76,8 @@ struct RawEnvelope {
     local_poster: Option<String>,
     #[serde(default)]
     local_actors_photo: HashMap<String, String>,
+    #[serde(default)]
+    local_preview_pics: Vec<String>,
     error: Option<String>,
     error_type: Option<String>,
 }
@@ -271,11 +273,13 @@ fn apply_common_args(
     config: &AppConfig,
     covers_dir: &Path,
     actors_dir: &Path,
+    previews_dir: &Path,
     cache_dir: &Path,
     force_refresh: bool,
 ) {
     let _ = std::fs::create_dir_all(covers_dir);
     let _ = std::fs::create_dir_all(actors_dir);
+    let _ = std::fs::create_dir_all(previews_dir);
     let _ = std::fs::create_dir_all(cache_dir);
 
     if let Some(ref proxy) = config.scraper_proxy {
@@ -305,6 +309,8 @@ fn apply_common_args(
     cmd.args(["--download-cover", &covers_dir.to_string_lossy()]);
     cmd.args(["--download-poster", &covers_dir.to_string_lossy()]);
     cmd.args(["--download-actors", &actors_dir.to_string_lossy()]);
+    cmd.args(["--download-previews", &previews_dir.to_string_lossy()]);
+    cmd.args(["--max-previews", "12"]);
 }
 
 fn envelope_to_metadata(video_path: &str, env: RawEnvelope) -> Result<VideoMetadata, String> {
@@ -322,6 +328,12 @@ fn envelope_to_metadata(video_path: &str, env: RawEnvelope) -> Result<VideoMetad
             merged_photos.insert(actor, local_path);
         }
     }
+
+    let merged_previews = if !env.local_preview_pics.is_empty() {
+        env.local_preview_pics
+    } else {
+        data.preview_pics
+    };
 
     Ok(VideoMetadata {
         video_path: video_path.to_string(),
@@ -342,7 +354,7 @@ fn envelope_to_metadata(video_path: &str, env: RawEnvelope) -> Result<VideoMetad
         runtime: data.runtime,
         release_date: data.release_date,
         score: data.score,
-        preview_pics: data.preview_pics,
+        preview_pics: merged_previews,
         preview_video: data.preview_video,
         magnet: data.magnet,
         source: data.source,
@@ -372,17 +384,27 @@ pub fn check_scraper(config: &AppConfig) -> Result<ScraperHealthInfo, String> {
 }
 
 /// Scrape a single video synchronously (call inside `spawn_blocking`).
+#[allow(clippy::too_many_arguments)]
 pub fn scrape_single(
     config: &AppConfig,
     video_path: &str,
     query_input: &str,
     covers_dir: &Path,
     actors_dir: &Path,
+    previews_dir: &Path,
     cache_dir: &Path,
     force_refresh: bool,
 ) -> Result<VideoMetadata, String> {
     let mut cmd = build_base_command(config)?;
-    apply_common_args(&mut cmd, config, covers_dir, actors_dir, cache_dir, force_refresh);
+    apply_common_args(
+        &mut cmd,
+        config,
+        covers_dir,
+        actors_dir,
+        previews_dir,
+        cache_dir,
+        force_refresh,
+    );
     cmd.arg("--json-envelope");
     cmd.arg(query_input);
 
@@ -410,11 +432,13 @@ pub fn scrape_single(
 
 /// Scrape multiple videos via a single streaming `--batch-stdin` Python process,
 /// with live cancellation support and consecutive-error circuit breaking.
+#[allow(clippy::too_many_arguments)]
 pub fn scrape_batch_streaming<F>(
     config: &AppConfig,
     jobs: &[(String, String)],
     covers_dir: &Path,
     actors_dir: &Path,
+    previews_dir: &Path,
     cache_dir: &Path,
     force_refresh: bool,
     cancel_flag: &Arc<AtomicBool>,
@@ -428,7 +452,15 @@ where
     }
 
     let mut cmd = build_base_command(config)?;
-    apply_common_args(&mut cmd, config, covers_dir, actors_dir, cache_dir, force_refresh);
+    apply_common_args(
+        &mut cmd,
+        config,
+        covers_dir,
+        actors_dir,
+        previews_dir,
+        cache_dir,
+        force_refresh,
+    );
     cmd.arg("--batch-stdin");
 
     // Never pipe stderr unread (the OS buffer fills after ~20-40 videos and deadlocks); a file keeps it diagnosable.
@@ -559,6 +591,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("wp-batch-test-{}", now_ts()));
         let covers = tmp.join("covers");
         let actors = tmp.join("actors");
+        let previews = tmp.join("previews");
         let cache = tmp.join("cache");
         let jobs: Vec<(String, String)> = (0..60)
             .map(|i| (format!("/tmp/no_number_{i}.mp4"), format!("随机无番号文件_{i}.mp4")))
@@ -570,6 +603,7 @@ mod tests {
             &jobs,
             &covers,
             &actors,
+            &previews,
             &cache,
             false,
             &cancel,

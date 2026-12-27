@@ -1,4 +1,21 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
 import type { FolderTreeNode, MediaTrack, SortState, VideoItem, VirtualFolder } from "./types";
+
+/** Resolves either a remote http(s)/data URL or a local file path into an <img>/<video> src. */
+export function resolveMediaSrc(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("data:") ||
+    trimmed.startsWith("blob:")
+  ) {
+    return trimmed;
+  }
+  return convertFileSrc(trimmed);
+}
 
 const naturalCollator = new Intl.Collator("zh-CN", {
   numeric: true,

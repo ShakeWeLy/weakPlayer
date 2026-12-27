@@ -258,6 +258,50 @@ class AsyncJavScraper:
                 logger.debug("Skipping actor photo %s (%s): %s", actor, photo_url, exc)
         return local_map
 
+    async def download_preview_pics(
+        self,
+        movie: MovieInfo,
+        dest_dir: str | Path,
+        *,
+        max_count: int = 12,
+    ) -> list[str]:
+        """Download official preview stills into ``dest_dir`` (best-effort, concurrent, skips existing).
+
+        Returns a list matching ``movie.preview_pics`` where successfully downloaded items are
+        resolved local file paths and undownloaded/extra items keep their original remote URLs.
+        """
+        if not movie.preview_pics:
+            return []
+        base_dir = Path(dest_dir)
+        base_dir.mkdir(parents=True, exist_ok=True)
+        safe_num = "".join(c if c.isalnum() or c in "-_" else "_" for c in movie.number).strip("_") or "movie"
+        limit = max(0, max_count)
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_one(idx: int, url: str) -> str:
+            if not url or idx >= limit:
+                return url
+            ext = Path(urlparse(url).path).suffix.lower()
+            if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+                ext = ".jpg"
+            target = base_dir / f"{safe_num}_{idx + 1:02d}{ext}"
+            if target.exists() and target.stat().st_size > 1024:
+                return str(target.resolve())
+            async with sem:
+                try:
+                    content = await self.http.download_bytes(url, site="preview", referer=movie.url)
+                    if content and len(content) > 512:
+                        target.write_bytes(content)
+                        return str(target.resolve())
+                except Exception as exc:
+                    logger.debug("Skipping preview pic %s #%d (%s): %s", movie.number, idx + 1, url, exc)
+            return url
+
+        results = await asyncio.gather(
+            *(_fetch_one(i, u) for i, u in enumerate(movie.preview_pics))
+        )
+        return list(results)
+
 
 class JavScraper:
     """Synchronous facade around ``AsyncJavScraper`` for convenient scripting."""
