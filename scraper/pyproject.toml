@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jav-scraper"
+version = "0.1.0"
+description = "Extensible multi-site JAV metadata scraper with intelligent field merging"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx[socks]>=0.27.0",
+    "lxml>=5.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+jav-scraper = "jav_scraper.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["jav_scraper*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

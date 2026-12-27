@@ -114,7 +114,7 @@ pub struct BatchItemOutcome {
     pub error_type: Option<String>,
 }
 
-/// Auto-locate the `weakJavaMetadata` project folder containing `jav_scraper/__init__.py`.
+/// Auto-locate the `scraper` (or legacy sibling `weakJavaMetadata`) folder containing `jav_scraper/__init__.py`.
 pub fn find_scraper_project_dir(configured: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
@@ -125,21 +125,25 @@ pub fn find_scraper_project_dir(configured: Option<&str>) -> Option<PathBuf> {
             candidates.push(PathBuf::from(env_dir));
         }
     }
-    // Sibling of current working directory (e.g. weakPlayer -> ../weakJavaMetadata)
+    // Embedded `scraper/` inside weakPlayer repo (preferred) and legacy sibling `weakJavaMetadata`
     if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scraper"));
         candidates.push(cwd.join("weakJavaMetadata"));
         if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("scraper"));
             candidates.push(parent.join("weakJavaMetadata"));
             if let Some(grand) = parent.parent() {
+                candidates.push(grand.join("scraper"));
                 candidates.push(grand.join("weakJavaMetadata"));
             }
         }
     }
-    // Relative to executable path (handles both `target/debug` and `.app/Contents/MacOS`)
+    // Relative to executable path (handles `target/debug`, `.app/Contents/MacOS`, Windows install dir)
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent();
         for _ in 0..6 {
             if let Some(dir) = cur {
+                candidates.push(dir.join("scraper"));
                 candidates.push(dir.join("weakJavaMetadata"));
                 cur = dir.parent();
             }
@@ -150,9 +154,20 @@ pub fn find_scraper_project_dir(configured: Option<&str>) -> Option<PathBuf> {
         candidates.push(PathBuf::from(&home).join("weakPython/weakJavaMetadata"));
     }
 
-    candidates
+    let valid: Vec<PathBuf> = candidates
         .into_iter()
-        .find(|dir| dir.join("jav_scraper").join("__init__.py").is_file())
+        .filter(|dir| dir.join("jav_scraper").join("__init__.py").is_file())
+        .collect();
+
+    // Prefer a candidate that already has a local `.venv` installed; otherwise return the first valid dir.
+    if let Some(with_venv) = valid.iter().find(|dir| {
+        [".venv/bin/python", ".venv/bin/python3", ".venv/Scripts/python.exe"]
+            .iter()
+            .any(|rel| dir.join(rel).is_file())
+    }) {
+        return Some(with_venv.clone());
+    }
+    valid.into_iter().next()
 }
 
 /// Auto-locate a Python interpreter capable of running `jav_scraper`.
@@ -172,6 +187,7 @@ pub fn find_scraper_python(configured: Option<&str>, project_dir: Option<&Path>)
         }
     }
     crate::library::find_binary("python3", None)
+        .or_else(|| crate::library::find_binary("python", None))
 }
 
 /// Locate a bundled standalone `jav-scraper` sidecar binary (e.g. inside

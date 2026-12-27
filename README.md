@@ -53,7 +53,31 @@ npm run tauri dev      # 开发调试
 npm run tauri build    # 构建应用
 ```
 
-### Windows 安装包（内置 libmpv / ffmpeg）
+### 内置影院元数据刮削引擎（`scraper/`）
+
+仓库已直接内置多站点刮削引擎 [`scraper/`](scraper/)（`jav_scraper`，支持 FANZA/DMM、JavDB、JavBus、JavLibrary、MGStage、JAV321、AVSOX、FC2）：
+
+```bash
+cd scraper
+python3 -m venv .venv
+# macOS / Linux:
+.venv/bin/pip install -r requirements.txt
+# Windows (PowerShell):
+# .venv\Scripts\pip install -r requirements.txt
+```
+
+配置好 `.venv` 后，weakPlayer 启动会自动识别 `scraper/` 目录。如需打包成**零 Python 依赖**的独立可执行 sidecar（供 macOS / Windows 安装包内嵌）：
+
+```bash
+cd scraper
+.venv/bin/pip install pyinstaller          # Windows 用 .venv\Scripts\pip
+.venv/bin/pyinstaller jav-scraper.spec     # 生成 scraper/dist/jav-scraper(.exe)
+```
+
+- **Windows**：若存在 `scraper/dist/jav-scraper.exe`（或设置 `JAV_SCRAPER_EXE`），`scripts/prepare-windows-bundle-deps.mjs` 会自动将其一起打进安装包 `bin\` 目录。
+- **macOS**：将 `scraper/dist/jav-scraper` 作为第三个参数传给 `scripts/bundle_macos_zero_deps.py` 即可自动内嵌并签名。
+
+### Windows 安装包（内置 libmpv / ffmpeg / 可选 jav-scraper）
 
 ```bash
 FFMPEG_DIR="C:/path/to/ffmpeg/bin" npm run tauri build

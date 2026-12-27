@@ -1,0 +1,35 @@
+{
+  "proxy": "http://127.0.0.1:7890",
+  "timeout": 15.0,
+  "max_retries": 2,
+  "retry_backoff": 1.0,
+  "min_interval": 0.5,
+  "jitter": 0.3,
+  "max_concurrency": 6,
+  "cache_enabled": true,
+  "cache_dir": ".jav_scraper_cache",
+  "cache_ttl": 604800,
+  "disabled_sites": [],
+  "sites": {
+    "fanza": {
+      "enabled": true,
+      "cookies": {
+        "age_check_done": "1"
+      }
+    },
+    "javdb": {
+      "enabled": true,
+      "cookies": {
+        "over18": "1",
+        "locale": "zh"
+      }
+    },
+    "javbus": {
+      "enabled": true,
+      "mirrors": [
+        "https://www.busjav.blog",
+        "https://www.javsee.cfd"
+      ]
+    }
+  }
+}

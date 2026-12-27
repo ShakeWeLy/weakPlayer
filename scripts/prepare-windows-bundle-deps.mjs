@@ -99,12 +99,28 @@ function isStaged() {
   return names.some((n) => LIBMPV_RE.test(n)) && REQUIRED.every((r) => names.includes(r));
 }
 
+function findScraperSidecar() {
+  const candidates = [];
+  if (process.env.JAV_SCRAPER_EXE) candidates.push(process.env.JAV_SCRAPER_EXE);
+  candidates.push(path.join(ROOT, "scraper", "dist", "jav-scraper.exe"));
+  return candidates.find((p) => existsSync(p) && statSync(p).isFile());
+}
+
+function stageScraperSidecarIfPresent() {
+  const src = findScraperSidecar();
+  if (!src) return;
+  const dest = path.join(OUT_BIN, "jav-scraper.exe");
+  copyFileSync(src, dest);
+  log(`bundled jav-scraper.exe from ${src}`);
+}
+
 async function main() {
   if (process.platform !== "win32") {
     log("skip (not Windows)");
     return;
   }
   if (isStaged()) {
+    stageScraperSidecarIfPresent();
     log(`already prepared → ${OUT_BIN}`);
     return;
   }
@@ -139,6 +155,7 @@ async function main() {
     }
   }
 
+  stageScraperSidecarIfPresent();
   if (!isStaged()) throw new Error("staging incomplete (missing libmpv, ffmpeg.exe or ffprobe.exe)");
   log(`staged ${readdirSync(OUT_BIN).join(", ")}`);
 }

@@ -7,6 +7,14 @@ src-tauri/gen/
 scripts/.cache/
 release/
 
+# Python scraper virtualenvs & build caches
+scraper/.venv/
+scraper/build/
+scraper/dist/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+
 # Local test media, databases, logs & backups
 data/
 *.db
