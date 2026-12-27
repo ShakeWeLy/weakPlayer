@@ -42,6 +42,8 @@
 
 ## 开发与打包
 
+> 跨平台开发前请先阅读 [docs/cross-platform.md](docs/cross-platform.md)，其中记录了 macOS ⇄ Windows 的常见问题与自查清单。
+
 ### 环境准备
 
 ```bash
