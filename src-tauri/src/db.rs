@@ -22,6 +22,33 @@ pub struct VirtualFolder {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct SeriesCatalogItem {
+    pub series_name: String,
+    pub number: String,
+    pub title: Option<String>,
+    pub cover_path: Option<String>,
+    pub cover_url: Option<String>,
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub actors: Vec<String>,
+    pub studio: Option<String>,
+    pub plot: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub preview_pics: Vec<String>,
+    pub preview_video: Option<String>,
+    pub magnet: Option<String>,
+    pub url: Option<String>,
+    pub source: Option<String>,
+    #[serde(default)]
+    pub detail_loaded: bool,
+    #[serde(default)]
+    pub fetched_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct MediaRoot {
     pub id: i64,
     pub name: String,
@@ -438,6 +465,32 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS favorite_series (
+                name TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS series_catalog_items (
+                series_name TEXT NOT NULL,
+                number TEXT NOT NULL,
+                title TEXT,
+                cover_path TEXT,
+                cover_url TEXT,
+                release_date TEXT,
+                actors_json TEXT NOT NULL DEFAULT '[]',
+                studio TEXT,
+                plot TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                preview_pics_json TEXT NOT NULL DEFAULT '[]',
+                preview_video TEXT,
+                magnet TEXT,
+                url TEXT,
+                source TEXT,
+                detail_loaded INTEGER NOT NULL DEFAULT 0,
+                fetched_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (series_name, number)
+            );
+
             CREATE TABLE IF NOT EXISTS kv_config (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -488,6 +541,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_bookmarks_video ON bookmarks(video_path, time_pos);
             CREATE INDEX IF NOT EXISTS idx_videos_hash ON videos(content_hash);
             CREATE INDEX IF NOT EXISTS idx_video_metadata_number ON video_metadata(number);
+            CREATE INDEX IF NOT EXISTS idx_series_catalog_name ON series_catalog_items(series_name);
             ",
         )
         .map_err(|e| format!("初始化数据库索引失败：{e}"))?;
@@ -2172,6 +2226,33 @@ impl Database {
             }
         }
 
+        // 4. Relocate series_catalog_items (cover_path, preview_pics)
+        let catalog_items = self.list_series_catalog(None)?;
+        for mut item in catalog_items {
+            let mut changed = false;
+            if let Some(ref cp) = item.cover_path {
+                if let Some(new_cp) = resolve_in_subdir(cp, &["covers"]) {
+                    item.cover_path = Some(new_cp);
+                    changed = true;
+                }
+            }
+            for pic in &mut item.preview_pics {
+                if let Some(new_p) = resolve_in_subdir(pic, &["previews"]) {
+                    *pic = new_p;
+                    changed = true;
+                }
+            }
+            if changed {
+                let pics_json = serde_json::to_string(&item.preview_pics).unwrap_or_else(|_| "[]".into());
+                let _ = self.conn.execute(
+                    "UPDATE series_catalog_items SET cover_path = ?1, preview_pics_json = ?2
+                     WHERE series_name = ?3 AND number = ?4",
+                    params![item.cover_path, pics_json, item.series_name, item.number],
+                );
+                updated += 1;
+            }
+        }
+
         Ok(updated)
     }
 
@@ -2212,6 +2293,207 @@ impl Database {
         self.list_favorite_actors()
     }
 
+    pub fn list_favorite_series(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM favorite_series ORDER BY created_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_favorite_series(&self, name: &str, favorite: bool) -> Result<Vec<String>, String> {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            if favorite {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO favorite_series (name, created_at) VALUES (?1, ?2)",
+                        params![trimmed, now_ts()],
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.conn
+                    .execute(
+                        "DELETE FROM favorite_series WHERE name = ?1",
+                        params![trimmed],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.list_favorite_series()
+    }
+
+    pub fn list_series_catalog(&self, series_name: Option<&str>) -> Result<Vec<SeriesCatalogItem>, String> {
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SeriesCatalogItem> {
+            let actors_str: String = r.get(6)?;
+            let genres_str: String = r.get(9)?;
+            let pics_str: String = r.get(10)?;
+            Ok(SeriesCatalogItem {
+                series_name: r.get(0)?,
+                number: r.get(1)?,
+                title: r.get(2)?,
+                cover_path: r.get(3)?,
+                cover_url: r.get(4)?,
+                release_date: r.get(5)?,
+                actors: serde_json::from_str(&actors_str).unwrap_or_default(),
+                studio: r.get(7)?,
+                plot: r.get(8)?,
+                genres: serde_json::from_str(&genres_str).unwrap_or_default(),
+                preview_pics: serde_json::from_str(&pics_str).unwrap_or_default(),
+                preview_video: r.get(11)?,
+                magnet: r.get(12)?,
+                url: r.get(13)?,
+                source: r.get(14)?,
+                detail_loaded: r.get::<_, i64>(15)? != 0,
+                fetched_at: r.get(16)?,
+            })
+        };
+
+        let mut out = Vec::new();
+        if let Some(name) = series_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT series_name, number, title, cover_path, cover_url, release_date,
+                            actors_json, studio, plot, genres_json, preview_pics_json,
+                            preview_video, magnet, url, source, detail_loaded, fetched_at
+                     FROM series_catalog_items
+                     WHERE series_name = ?1
+                     ORDER BY COALESCE(release_date, '') DESC, number DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![name], map_row).map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT series_name, number, title, cover_path, cover_url, release_date,
+                            actors_json, studio, plot, genres_json, preview_pics_json,
+                            preview_video, magnet, url, source, detail_loaded, fetched_at
+                     FROM series_catalog_items
+                     ORDER BY series_name ASC, COALESCE(release_date, '') DESC, number DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_series_catalog_items(
+        &mut self,
+        series_name: &str,
+        items: &[SeriesCatalogItem],
+    ) -> Result<Vec<SeriesCatalogItem>, String> {
+        let sname = series_name.trim();
+        if sname.is_empty() {
+            return Err("系列名称不能为空".into());
+        }
+        let ts = now_ts();
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO series_catalog_items (
+                        series_name, number, title, cover_path, cover_url, release_date,
+                        actors_json, studio, plot, genres_json, preview_pics_json,
+                        preview_video, magnet, url, source, detail_loaded, fetched_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                     ON CONFLICT(series_name, number) DO UPDATE SET
+                        title = COALESCE(NULLIF(excluded.title, ''), series_catalog_items.title),
+                        cover_path = COALESCE(NULLIF(excluded.cover_path, ''), series_catalog_items.cover_path),
+                        cover_url = COALESCE(NULLIF(excluded.cover_url, ''), series_catalog_items.cover_url),
+                        release_date = COALESCE(NULLIF(excluded.release_date, ''), series_catalog_items.release_date),
+                        actors_json = CASE WHEN excluded.actors_json != '[]' THEN excluded.actors_json ELSE series_catalog_items.actors_json END,
+                        studio = COALESCE(NULLIF(excluded.studio, ''), series_catalog_items.studio),
+                        plot = COALESCE(NULLIF(excluded.plot, ''), series_catalog_items.plot),
+                        genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE series_catalog_items.genres_json END,
+                        preview_pics_json = CASE WHEN excluded.preview_pics_json != '[]' THEN excluded.preview_pics_json ELSE series_catalog_items.preview_pics_json END,
+                        preview_video = COALESCE(NULLIF(excluded.preview_video, ''), series_catalog_items.preview_video),
+                        magnet = COALESCE(NULLIF(excluded.magnet, ''), series_catalog_items.magnet),
+                        url = COALESCE(NULLIF(excluded.url, ''), series_catalog_items.url),
+                        source = COALESCE(NULLIF(excluded.source, ''), series_catalog_items.source),
+                        detail_loaded = MAX(series_catalog_items.detail_loaded, excluded.detail_loaded),
+                        fetched_at = excluded.fetched_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for item in items {
+                let num = item.number.trim().to_uppercase();
+                if num.is_empty() {
+                    continue;
+                }
+                let actors_json = serde_json::to_string(&item.actors).unwrap_or_else(|_| "[]".into());
+                let genres_json = serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".into());
+                let pics_json = serde_json::to_string(&item.preview_pics).unwrap_or_else(|_| "[]".into());
+                stmt.execute(params![
+                    sname,
+                    num,
+                    item.title,
+                    item.cover_path,
+                    item.cover_url,
+                    item.release_date,
+                    actors_json,
+                    item.studio,
+                    item.plot,
+                    genres_json,
+                    pics_json,
+                    item.preview_video,
+                    item.magnet,
+                    item.url,
+                    item.source,
+                    if item.detail_loaded { 1 } else { 0 },
+                    if item.fetched_at > 0 { item.fetched_at } else { ts },
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.list_series_catalog(Some(sname))
+    }
+
+    pub fn update_series_catalog_item_detail(
+        &mut self,
+        series_name: &str,
+        meta: &VideoMetadata,
+    ) -> Result<SeriesCatalogItem, String> {
+        let item = SeriesCatalogItem {
+            series_name: series_name.trim().to_string(),
+            number: meta.number.trim().to_uppercase(),
+            title: meta.title.clone().or_else(|| meta.origin_title.clone()),
+            cover_path: meta.cover_path.clone(),
+            cover_url: meta.cover_url.clone(),
+            release_date: meta.release_date.clone(),
+            actors: meta.actors.clone(),
+            studio: meta.studio.clone(),
+            plot: meta.plot.clone(),
+            genres: meta.genres.clone(),
+            preview_pics: meta.preview_pics.clone(),
+            preview_video: meta.preview_video.clone(),
+            magnet: meta.magnet.clone(),
+            url: meta.url.clone(),
+            source: meta.source.clone(),
+            detail_loaded: true,
+            fetched_at: now_ts(),
+        };
+        let list = self.upsert_series_catalog_items(series_name, &[item.clone()])?;
+        Ok(list
+            .into_iter()
+            .find(|x| x.number.eq_ignore_ascii_case(&item.number))
+            .unwrap_or(item))
+    }
+
     pub fn export_backup_json(&self) -> Result<String, String> {
         let payload = serde_json::json!({
             "version": 2,
@@ -2223,6 +2505,8 @@ impl Database {
             "videos": self.list_videos()?,
             "videoMetadata": self.list_metadata()?,
             "favoriteActors": self.list_favorite_actors()?,
+            "favoriteSeries": self.list_favorite_series()?,
+            "seriesCatalog": self.list_series_catalog(None)?,
             "watchSessions": self.list_watch_sessions()?,
             "reviews": self.list_reviews()?,
             "bookmarks": self.list_bookmarks(None)?,
@@ -2346,6 +2630,29 @@ impl Database {
                         restored_fav_actors += 1;
                     }
                 }
+            }
+        }
+        if let Some(fser) = val.get("favoriteSeries").and_then(|v| v.as_array()) {
+            for f in fser {
+                if let Some(name) = f.as_str() {
+                    let _ = self.toggle_favorite_series(name, true);
+                }
+            }
+        }
+        if let Some(scats) = val.get("seriesCatalog").and_then(|v| v.as_array()) {
+            let mut by_series: HashMap<String, Vec<SeriesCatalogItem>> = HashMap::new();
+            for s in scats {
+                if let Ok(item) = serde_json::from_value::<SeriesCatalogItem>(s.clone()) {
+                    if !item.series_name.trim().is_empty() && !item.number.trim().is_empty() {
+                        by_series
+                            .entry(item.series_name.clone())
+                            .or_default()
+                            .push(item);
+                    }
+                }
+            }
+            for (sname, items) in by_series {
+                let _ = self.upsert_series_catalog_items(&sname, &items);
             }
         }
         if let Some(revs) = val.get("reviews").and_then(|v| v.as_array()) {

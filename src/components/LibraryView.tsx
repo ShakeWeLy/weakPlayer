@@ -15,7 +15,7 @@ import {
 } from "../format";
 import Icon from "../icons";
 import MetadataBatchButton from "./MetadataBatchButton";
-import { WATCH_LATER_PLAYLIST, type MediaRoot, type NavTarget, type Playlist, type ScrapeBatchMode, type ScrapeProgress, type SortKey, type SortState, type VideoItem, type VideoMetadata, type VideoReview } from "../types";
+import { WATCH_LATER_PLAYLIST, type MediaRoot, type NavTarget, type Playlist, type ScrapeBatchMode, type ScrapeProgress, type SeriesCatalogItem, type SortKey, type SortState, type VideoItem, type VideoMetadata, type VideoReview } from "../types";
 
 interface Props {
   roots: MediaRoot[];
@@ -25,6 +25,10 @@ interface Props {
   reviews: Map<string, VideoReview>;
   metadataMap: Map<string, VideoMetadata>;
   favoriteActors: Set<string>;
+  favoriteSeries: Set<string>;
+  seriesCatalogItems: SeriesCatalogItem[];
+  allLocalNumberKeys: Set<string>;
+  fetchingSeries: boolean;
   hoverPreview: boolean;
   scrapeProgress: ScrapeProgress | null;
   playlists: Playlist[];
@@ -58,6 +62,9 @@ interface Props {
   onToggleFavorite: (video: VideoItem) => void;
   onToggleWatchLater: (video: VideoItem) => void;
   onToggleFavoriteActor: (name: string, favorite: boolean) => void;
+  onToggleFavoriteSeries: (name: string, favorite: boolean) => void;
+  onFetchSeriesCatalog: (seriesName: string, seedNumbers: string[]) => void;
+  onOpenMissingDetail: (item: SeriesCatalogItem) => void;
   onContextMenu: (video: VideoItem, x: number, y: number) => void;
   onAddRoot: () => void;
   onOpenFile: () => void;
@@ -113,6 +120,10 @@ export default function LibraryView({
   reviews,
   metadataMap,
   favoriteActors,
+  favoriteSeries,
+  seriesCatalogItems,
+  allLocalNumberKeys,
+  fetchingSeries,
   hoverPreview,
   scrapeProgress,
   playlists,
@@ -146,6 +157,9 @@ export default function LibraryView({
   onToggleFavorite,
   onToggleWatchLater,
   onToggleFavoriteActor,
+  onToggleFavoriteSeries,
+  onFetchSeriesCatalog,
+  onOpenMissingDetail,
   onContextMenu,
   onAddRoot,
   onOpenFile,
@@ -165,6 +179,7 @@ export default function LibraryView({
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [editingPlName, setEditingPlName] = useState<string | null>(null);
   const [batchPlId, setBatchPlId] = useState<string>("");
+  const [seriesViewFilter, setSeriesViewFilter] = useState<"all" | "local" | "missing">("all");
   // Hover dynamic preview carousel state (#12)
   const [hoverState, setHoverState] = useState<{ path: string; idx: number } | null>(null);
   const hoverDelayRef = useRef<number | null>(null);
@@ -198,6 +213,74 @@ export default function LibraryView({
   };
 
   useEffect(() => () => stopHoverPreview(), []);
+
+  useEffect(() => {
+    setSeriesViewFilter("all");
+  }, [nav.kind, nav.kind === "series" ? nav.name : ""]);
+
+  // Series profile summary banner & missing catalog computation when browsing a specific series
+  const seriesProfile = useMemo(() => {
+    if (nav.kind !== "series") return null;
+    const seriesName = nav.name;
+    let cover: string | null = null;
+    let watched = 0;
+    let totalPlays = 0;
+    let ratingSum = 0;
+    let ratedCount = 0;
+    const seedNumbers: string[] = [];
+    const seenSeeds = new Set<string>();
+
+    for (const v of videos) {
+      if (v.completed) watched += 1;
+      totalPlays += v.playCount ?? 0;
+      const r = reviews.get(v.path);
+      if (r?.rating != null) {
+        ratingSum += r.rating;
+        ratedCount += 1;
+      }
+      const m = metadataMap.get(v.path);
+      if (m) {
+        if (!cover) {
+          cover = resolveMediaSrc(m.coverPath ?? m.coverUrl ?? v.thumbPath);
+        }
+        if (m.number && !seenSeeds.has(m.number)) {
+          seenSeeds.add(m.number);
+          seedNumbers.push(m.number);
+        }
+      }
+    }
+
+    const q = search.trim().toLowerCase();
+    const allMissing = seriesCatalogItems.filter((item) => {
+      const key = item.number.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      return !allLocalNumberKeys.has(key);
+    });
+    const visibleMissing = q
+      ? allMissing.filter((item) =>
+          `${item.number} ${item.title ?? ""} ${item.actors.join(" ")} ${item.releaseDate ?? ""}`
+            .toLowerCase()
+            .includes(q),
+        )
+      : allMissing;
+
+    if (!cover && seriesCatalogItems[0]) {
+      cover = resolveMediaSrc(seriesCatalogItems[0].coverPath ?? seriesCatalogItems[0].coverUrl);
+    }
+
+    return {
+      name: seriesName,
+      cover,
+      localCount: videos.length,
+      totalCatalog: seriesCatalogItems.length,
+      allMissingCount: allMissing.length,
+      missingItems: visibleMissing,
+      watched,
+      totalPlays,
+      avgRating: ratedCount > 0 ? ratingSum / ratedCount : null,
+      favorite: favoriteSeries.has(seriesName),
+      seedNumbers,
+    };
+  }, [nav, videos, reviews, metadataMap, favoriteSeries, seriesCatalogItems, allLocalNumberKeys, search]);
 
   // Actor profile summary banner when browsing a specific actor (#9)
   const actorProfile = useMemo(() => {
@@ -796,7 +879,95 @@ export default function LibraryView({
           </section>
         )}
 
-        {videos.length === 0 ? (
+        {seriesProfile && (
+          <section className="actor-profile-banner series-profile-banner">
+            <div className="series-profile-cover">
+              {seriesProfile.cover ? (
+                <img src={seriesProfile.cover} alt={seriesProfile.name} />
+              ) : (
+                <span className="actor-initial">{seriesProfile.name.slice(0, 1)}</span>
+              )}
+            </div>
+            <div className="actor-profile-info">
+              <div className="actor-profile-top">
+                <h2>{seriesProfile.name}</h2>
+                <button
+                  type="button"
+                  className={`small ${seriesProfile.favorite ? "primary" : ""}`}
+                  onClick={() => onToggleFavoriteSeries(seriesProfile.name, !seriesProfile.favorite)}
+                >
+                  <Icon name={seriesProfile.favorite ? "heartFill" : "heart"} size={13} />
+                  {seriesProfile.favorite ? "已收藏系列" : "收藏系列"}
+                </button>
+                <button
+                  type="button"
+                  className="small primary"
+                  disabled={fetchingSeries || seriesProfile.seedNumbers.length === 0}
+                  onClick={() =>
+                    onFetchSeriesCatalog(seriesProfile.name, seriesProfile.seedNumbers)
+                  }
+                  title="在线抓取该系列全部官方作品，自动比对本地并灰显缺失作品"
+                >
+                  <Icon name="refresh" size={13} />
+                  {fetchingSeries
+                    ? "正在获取系列全集…"
+                    : seriesProfile.totalCatalog > 0
+                      ? "刷新系列全集"
+                      : "获取系列全部作品"}
+                </button>
+              </div>
+              <div className="actor-profile-stats">
+                <span>本地已收录 {seriesProfile.localCount} 部</span>
+                {seriesProfile.totalCatalog > 0 && (
+                  seriesProfile.allMissingCount === 0 ? (
+                    <span className="accent-stat">
+                      官方共 {seriesProfile.totalCatalog} 部 · 已全部集齐 ✓
+                    </span>
+                  ) : (
+                    <span>
+                      官方共 {seriesProfile.totalCatalog} 部 ·{" "}
+                      <strong className="missing-stat-num">
+                        缺失 {seriesProfile.allMissingCount} 部
+                      </strong>
+                    </span>
+                  )
+                )}
+                <span>已看完 {seriesProfile.watched} 部</span>
+                <span>累计播放 {seriesProfile.totalPlays} 次</span>
+                {seriesProfile.avgRating != null && (
+                  <span className="accent-stat">我的均分 ★ {seriesProfile.avgRating.toFixed(1)}</span>
+                )}
+              </div>
+              {seriesProfile.allMissingCount > 0 && (
+                <div className="series-filter-tabs">
+                  <button
+                    type="button"
+                    className={`mini-btn ${seriesViewFilter === "all" ? "primary" : ""}`}
+                    onClick={() => setSeriesViewFilter("all")}
+                  >
+                    全部 ({seriesProfile.localCount + seriesProfile.missingItems.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`mini-btn ${seriesViewFilter === "local" ? "primary" : ""}`}
+                    onClick={() => setSeriesViewFilter("local")}
+                  >
+                    仅本地已有 ({seriesProfile.localCount})
+                  </button>
+                  <button
+                    type="button"
+                    className={`mini-btn ${seriesViewFilter === "missing" ? "primary" : ""}`}
+                    onClick={() => setSeriesViewFilter("missing")}
+                  >
+                    仅缺失 ({seriesProfile.missingItems.length})
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {seriesProfile && seriesViewFilter === "missing" ? null : videos.length === 0 ? (
           <div className="empty-state">
             <div className="empty-orb">
               <Icon name="film" size={34} />
@@ -1219,6 +1390,62 @@ export default function LibraryView({
             </div>
           </div>
         )}
+
+        {seriesProfile &&
+          seriesViewFilter !== "local" &&
+          seriesProfile.missingItems.length > 0 && (
+            <section className="missing-series-section">
+              <div className="missing-series-head">
+                <h3>
+                  系列缺失作品（{seriesProfile.missingItems.length} 部）
+                </h3>
+                <small>灰显表示本地尚未收录，点击任意卡片仍可查看详情与补抓完整信息</small>
+              </div>
+              <div className="missing-series-grid">
+                {seriesProfile.missingItems.map((item) => {
+                  const mCover = resolveMediaSrc(item.coverPath ?? item.coverUrl);
+                  const subLine = item.actors.length
+                    ? item.actors.slice(0, 2).join(" / ") +
+                      (item.releaseDate ? ` · ${item.releaseDate}` : "")
+                    : item.releaseDate || "点击查看详情";
+                  return (
+                    <article
+                      key={`${item.seriesName}:${item.number}`}
+                      className="video-card missing-series-card"
+                      onClick={() => onOpenMissingDetail(item)}
+                      title={`${item.number} · ${item.title || ""}（本地缺失，点击查看详细信息）`}
+                    >
+                      <div className="poster-wrap">
+                        {mCover ? (
+                          <img src={mCover} alt={item.title || item.number} loading="lazy" />
+                        ) : (
+                          <div className="poster-placeholder">
+                            <Icon name="film" size={26} />
+                            <span>{item.number}</span>
+                          </div>
+                        )}
+                        <div className="badge-top-left">
+                          <span className="pill missing-pill">缺失</span>
+                          <span className="pill number-pill">{item.number}</span>
+                        </div>
+                      </div>
+                      <div className="card-body">
+                        <h3 title={item.title || item.number}>{item.title || item.number}</h3>
+                        <div className="card-meta">
+                          <span className="card-cat" title={subLine}>
+                            {subLine}
+                          </span>
+                          <span className="card-size">
+                            {item.detailLoaded ? "已详查" : "待查详情"}
+                          </span>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          )}
       </div>
     </main>
   );

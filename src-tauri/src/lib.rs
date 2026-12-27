@@ -25,8 +25,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWin
 
 use crate::{
     db::{
-        AppConfig, Database, MediaRoot, Playlist, VideoBookmark, VideoItem, VideoMetadata,
-        VideoReview, VirtualFolder, WatchSession,
+        AppConfig, Database, MediaRoot, Playlist, SeriesCatalogItem, VideoBookmark, VideoItem,
+        VideoMetadata, VideoReview, VirtualFolder, WatchSession,
     },
     diagnostics::LogEntry,
     player::{MpvPlayer, NativeViewHandle, PlayerEvent, PlayerStatus},
@@ -2073,6 +2073,89 @@ fn toggle_favorite_actor(
 }
 
 #[tauri::command]
+fn list_favorite_series(state: State<AppState>) -> Result<Vec<String>, String> {
+    state.db.lock().unwrap().list_favorite_series()
+}
+
+#[tauri::command]
+fn toggle_favorite_series(
+    state: State<AppState>,
+    name: String,
+    favorite: bool,
+) -> Result<Vec<String>, String> {
+    state.db.lock().unwrap().toggle_favorite_series(&name, favorite)
+}
+
+#[tauri::command]
+fn list_series_catalog(
+    state: State<AppState>,
+    series_name: Option<String>,
+) -> Result<Vec<SeriesCatalogItem>, String> {
+    state
+        .db
+        .lock()
+        .unwrap()
+        .list_series_catalog(series_name.as_deref())
+}
+
+#[tauri::command]
+async fn fetch_series_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    series_name: String,
+    seed_numbers: Vec<String>,
+) -> Result<Vec<SeriesCatalogItem>, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let cdir = covers_dir(&app);
+    let sname = series_name.clone();
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        scraper::fetch_series_catalog(&cfg, &sname, &seed_numbers, &cdir)
+    })
+    .await
+    .map_err(|e| format!("获取系列任务异常：{e}"))??;
+
+    let saved = state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_series_catalog_items(&series_name, &items)?;
+    diagnostics::push(
+        "info",
+        "scraper",
+        format!("已获取系列「{series_name}」全部作品：共 {} 部", saved.len()),
+    );
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn fetch_missing_series_item_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    series_name: String,
+    number: String,
+) -> Result<SeriesCatalogItem, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let cdir = covers_dir(&app);
+    let adir = actors_dir(&app);
+    let pdir = previews_dir(&app);
+    let cache_dir = scraper_cache_dir(&app);
+    let num = number.clone();
+    let virtual_path = format!("missing://{num}");
+
+    let meta = tauri::async_runtime::spawn_blocking(move || {
+        scraper::scrape_single(&cfg, &virtual_path, &num, &cdir, &adir, &pdir, &cache_dir, false)
+    })
+    .await
+    .map_err(|e| format!("获取缺失影片详情异常：{e}"))??;
+
+    state
+        .db
+        .lock()
+        .unwrap()
+        .update_series_catalog_item_detail(&series_name, &meta)
+}
+
+#[tauri::command]
 fn export_diary_csv(state: State<AppState>, target_path: String) -> Result<String, String> {
     let csv = state.db.lock().unwrap().export_diary_csv()?;
     std::fs::write(&target_path, csv).map_err(|e| format!("导出 CSV 失败：{e}"))?;
@@ -3039,6 +3122,11 @@ pub fn run() {
             import_migration_zip,
             list_favorite_actors,
             toggle_favorite_actor,
+            list_favorite_series,
+            toggle_favorite_series,
+            list_series_catalog,
+            fetch_series_catalog,
+            fetch_missing_series_item_detail,
             export_diary_csv,
             export_reviews_markdown,
             save_base64_file,

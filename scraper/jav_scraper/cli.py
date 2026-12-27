@@ -25,6 +25,7 @@ from .exceptions import JavScraperError
 from .models import MovieInfo
 from .parser import parse_number
 from .scraper import AsyncJavScraper
+from .series import fetch_series_catalog
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -70,6 +71,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--check",
         action="store_true",
         help="Print scraper version and registered sites as JSON and exit",
+    )
+    parser.add_argument(
+        "--fetch-series",
+        metavar="SERIES_NAME",
+        help="Fetch all works in a series using --seed-numbers and print JSON envelope",
+    )
+    parser.add_argument(
+        "--seed-numbers",
+        help="Comma-separated local JAV numbers belonging to the series (for --fetch-series)",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=12,
+        help="Max pages to paginate when running --fetch-series (default: 12)",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
     return parser
@@ -335,6 +351,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg = _build_config(args)
     selected_sites = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
+
+    if args.fetch_series:
+        seeds = [s.strip() for s in (args.seed_numbers or "").split(",") if s.strip()]
+        res = asyncio.run(
+            fetch_series_catalog(
+                args.fetch_series,
+                seeds,
+                config=cfg,
+                download_covers_dir=args.download_cover,
+                max_pages=args.max_pages,
+            )
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
 
     if args.batch_stdin:
         return asyncio.run(_run_batch(cfg, args, selected_sites))

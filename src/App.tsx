@@ -10,6 +10,7 @@ import ContextMenu, { type MenuEntry } from "./components/ContextMenu";
 import DiaryView from "./components/DiaryView";
 import HomeView from "./components/HomeView";
 import LibraryView from "./components/LibraryView";
+import MissingMovieModal from "./components/MissingMovieModal";
 import MonitorWallView from "./components/MonitorWallView";
 import MoveToFolderModal, { type VirtualFolderModalRequest } from "./components/MoveToFolderModal";
 import PlayerOverlay from "./components/PlayerOverlay";
@@ -48,6 +49,7 @@ import {
   type ScrapeBatchMode,
   type ScrapeProgress,
   type ScreenshotItem,
+  type SeriesCatalogItem,
   type SortState,
   type VideoBookmark,
   type VideoItem,
@@ -160,6 +162,11 @@ export default function App() {
   const [reviews, setReviews] = useState<VideoReview[]>([]);
   const [metadataList, setMetadataList] = useState<VideoMetadata[]>([]);
   const [favoriteActorsList, setFavoriteActorsList] = useState<string[]>([]);
+  const [favoriteSeriesList, setFavoriteSeriesList] = useState<string[]>([]);
+  const [seriesCatalogList, setSeriesCatalogList] = useState<SeriesCatalogItem[]>([]);
+  const [fetchingSeriesName, setFetchingSeriesName] = useState<string | null>(null);
+  const [missingModalItem, setMissingModalItem] = useState<SeriesCatalogItem | null>(null);
+  const [loadingMissingDetail, setLoadingMissingDetail] = useState(false);
   const [scrapingPaths, setScrapingPaths] = useState<Set<string>>(() => new Set());
   const [scrapeProgress, setScrapeProgress] = useState<ScrapeProgress | null>(null);
   const [scrapeLogOpen, setScrapeLogOpen] = useState(false);
@@ -343,6 +350,25 @@ export default function App() {
     [metadataList],
   );
   const favoriteActors = useMemo(() => new Set(favoriteActorsList), [favoriteActorsList]);
+  const favoriteSeries = useMemo(() => new Set(favoriteSeriesList), [favoriteSeriesList]);
+  const seriesCatalogMap = useMemo(() => {
+    const map = new Map<string, SeriesCatalogItem[]>();
+    for (const item of seriesCatalogList) {
+      const arr = map.get(item.seriesName);
+      if (arr) arr.push(item);
+      else map.set(item.seriesName, [item]);
+    }
+    return map;
+  }, [seriesCatalogList]);
+  const allLocalNumberKeys = useMemo(() => {
+    const set = new Set<string>();
+    const validPaths = new Set(videos.map((v) => v.path));
+    for (const m of metadataList) {
+      if (!validPaths.has(m.videoPath) || !m.number) continue;
+      set.add(m.number.replace(/[^A-Za-z0-9]/g, "").toUpperCase());
+    }
+    return set;
+  }, [metadataList, videos]);
   const wallSet = useMemo(() => new Set(wallQueue), [wallQueue]);
   const detailVideo = detailPath ? (videoMap.get(detailPath) ?? null) : null;
 
@@ -436,18 +462,24 @@ export default function App() {
   }, [active]);
 
   const refreshDiaryData = useCallback(async () => {
-    const [sess, revs, bms, metas, favActors] = await Promise.all([
+    const [sess, revs, bms, metas, favActors, favSeries, sCatalog] = await Promise.all([
       invoke<WatchSession[]>("list_watch_sessions").catch(() => [] as WatchSession[]),
       invoke<VideoReview[]>("list_reviews").catch(() => [] as VideoReview[]),
       invoke<VideoBookmark[]>("list_bookmarks", { videoPath: null }).catch(() => [] as VideoBookmark[]),
       invoke<VideoMetadata[]>("list_video_metadata").catch(() => [] as VideoMetadata[]),
       invoke<string[]>("list_favorite_actors").catch(() => [] as string[]),
+      invoke<string[]>("list_favorite_series").catch(() => [] as string[]),
+      invoke<SeriesCatalogItem[]>("list_series_catalog", { seriesName: null }).catch(
+        () => [] as SeriesCatalogItem[],
+      ),
     ]);
     setSessions(sess);
     setReviews(revs);
     setBookmarks(bms);
     setMetadataList(metas);
     setFavoriteActorsList(favActors);
+    setFavoriteSeriesList(favSeries);
+    setSeriesCatalogList(sCatalog);
   }, []);
 
   const refreshScreenshots = useCallback(async () => {
@@ -461,7 +493,7 @@ export default function App() {
     if (booted.current) return;
     booted.current = true;
     (async () => {
-      const [cfg, envInfo, snap, sess, revs, metas, favActors, bms, shots, pendingOpen] = await Promise.all([
+      const [cfg, envInfo, snap, sess, revs, metas, favActors, favSeries, sCatalog, bms, shots, pendingOpen] = await Promise.all([
         invoke<AppConfig>("get_config"),
         invoke<EnvironmentInfo>("get_env_info"),
         invoke<LibrarySnapshot>("get_library"),
@@ -469,6 +501,10 @@ export default function App() {
         invoke<VideoReview[]>("list_reviews"),
         invoke<VideoMetadata[]>("list_video_metadata").catch(() => [] as VideoMetadata[]),
         invoke<string[]>("list_favorite_actors").catch(() => [] as string[]),
+        invoke<string[]>("list_favorite_series").catch(() => [] as string[]),
+        invoke<SeriesCatalogItem[]>("list_series_catalog", { seriesName: null }).catch(
+          () => [] as SeriesCatalogItem[],
+        ),
         invoke<VideoBookmark[]>("list_bookmarks", { videoPath: null }),
         invoke<ScreenshotItem[]>("list_screenshots"),
         invoke<string | null>("take_pending_open").catch(() => null),
@@ -480,6 +516,8 @@ export default function App() {
       setReviews(revs);
       setMetadataList(metas);
       setFavoriteActorsList(favActors);
+      setFavoriteSeriesList(favSeries);
+      setSeriesCatalogList(sCatalog);
       setBookmarks(bms);
       setScreenshots(shots);
       if (pendingOpen) {
@@ -1182,6 +1220,66 @@ export default function App() {
       showInfo(favorite ? `已收藏并置顶演员「${name}」` : `已取消收藏演员「${name}」`);
     } catch (e) {
       showError(e);
+    }
+  };
+
+  const toggleFavoriteSeries = async (name: string, favorite: boolean) => {
+    try {
+      const updated = await invoke<string[]>("toggle_favorite_series", { name, favorite });
+      setFavoriteSeriesList(updated);
+      showInfo(favorite ? `已收藏并置顶系列「${name}」` : `已取消收藏系列「${name}」`);
+    } catch (e) {
+      showError(e);
+    }
+  };
+
+  const fetchSeriesCatalog = async (seriesName: string, seedNumbers: string[]) => {
+    if (fetchingSeriesName) return;
+    setFetchingSeriesName(seriesName);
+    showInfo(`正在获取系列「${seriesName}」的全部官方作品…`);
+    try {
+      const items = await invoke<SeriesCatalogItem[]>("fetch_series_catalog", {
+        seriesName,
+        seedNumbers,
+      });
+      setSeriesCatalogList((prev) => [
+        ...prev.filter((x) => x.seriesName !== seriesName),
+        ...items,
+      ]);
+      const missingCount = items.filter(
+        (it) => !allLocalNumberKeys.has(it.number.replace(/[^A-Za-z0-9]/g, "").toUpperCase()),
+      ).length;
+      showInfo(
+        `系列「${seriesName}」共获取 ${items.length} 部官方作品，其中本地缺失 ${missingCount} 部`,
+      );
+    } catch (e) {
+      showError(e);
+    } finally {
+      setFetchingSeriesName(null);
+    }
+  };
+
+  const fetchMissingSeriesItemDetail = async (seriesName: string, number: string) => {
+    setLoadingMissingDetail(true);
+    try {
+      const updated = await invoke<SeriesCatalogItem>("fetch_missing_series_item_detail", {
+        seriesName,
+        number,
+      });
+      setSeriesCatalogList((prev) =>
+        prev.map((x) =>
+          x.seriesName === updated.seriesName &&
+          x.number.toUpperCase() === updated.number.toUpperCase()
+            ? updated
+            : x,
+        ),
+      );
+      setMissingModalItem(updated);
+      showInfo(`已获取 ${updated.number} 的完整作品信息`);
+    } catch (e) {
+      showError(e);
+    } finally {
+      setLoadingMissingDetail(false);
     }
   };
 
@@ -2313,9 +2411,13 @@ export default function App() {
             metadataMap={metadataMap}
             reviews={reviewMap}
             favoriteActors={favoriteActors}
+            favoriteSeries={favoriteSeries}
+            seriesCatalogMap={seriesCatalogMap}
+            allLocalNumberKeys={allLocalNumberKeys}
             scrapeProgress={scrapeProgress}
             onNav={setNav}
             onToggleFavoriteActor={(name, fav) => void toggleFavoriteActor(name, fav)}
+            onToggleFavoriteSeries={(name, fav) => void toggleFavoriteSeries(name, fav)}
             onRunBatch={(paths, mode) => void scrapeBatchVideos(paths, mode)}
             onCancelScrape={() => void cancelScrapeBatch()}
             onOpenSettings={() => setSettingsOpen(true)}
@@ -2338,6 +2440,12 @@ export default function App() {
             reviews={reviewMap}
             metadataMap={metadataMap}
             favoriteActors={favoriteActors}
+            favoriteSeries={favoriteSeries}
+            seriesCatalogItems={
+              nav.kind === "series" ? (seriesCatalogMap.get(nav.name) ?? []) : []
+            }
+            allLocalNumberKeys={allLocalNumberKeys}
+            fetchingSeries={nav.kind === "series" && fetchingSeriesName === nav.name}
             hoverPreview={config.hoverPreview}
             scrapeProgress={scrapeProgress}
             playlists={playlists}
@@ -2371,6 +2479,9 @@ export default function App() {
             onToggleFavorite={(v) => void toggleFavorite(v)}
             onToggleWatchLater={(v) => void toggleWatchLater(v)}
             onToggleFavoriteActor={(name, fav) => void toggleFavoriteActor(name, fav)}
+            onToggleFavoriteSeries={(name, fav) => void toggleFavoriteSeries(name, fav)}
+            onFetchSeriesCatalog={(sname, seeds) => void fetchSeriesCatalog(sname, seeds)}
+            onOpenMissingDetail={(item) => setMissingModalItem(item)}
             onContextMenu={(video, x, y) => setMenu({ items: buildMenu(video), x, y })}
             onAddRoot={() => void addRoot()}
             onOpenFile={() => void openLocalFile()}
@@ -2531,6 +2642,25 @@ export default function App() {
           onToast={showInfo}
           onError={showError}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {missingModalItem && (
+        <MissingMovieModal
+          item={missingModalItem}
+          loadingDetail={loadingMissingDetail}
+          onClose={() => setMissingModalItem(null)}
+          onFetchDetail={(sname, num) => void fetchMissingSeriesItemDetail(sname, num)}
+          onSelectActor={(name) => setNav({ kind: "actor", name })}
+          onSelectStudio={(name) => setNav({ kind: "studio", name })}
+          onSelectTag={(tag) => {
+            setTagFilter(tag);
+            setNav({ kind: "all" });
+          }}
+          onCopyText={(text, label) => {
+            void navigator.clipboard.writeText(text);
+            showInfo(`已复制${label}`);
+          }}
         />
       )}
 

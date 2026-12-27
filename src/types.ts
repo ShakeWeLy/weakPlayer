@@ -124,6 +124,26 @@ export interface VideoMetadata {
   scrapedAt: number;
 }
 
+export interface SeriesCatalogItem {
+  seriesName: string;
+  number: string;
+  title: string | null;
+  coverPath: string | null;
+  coverUrl: string | null;
+  releaseDate: string | null;
+  actors: string[];
+  studio: string | null;
+  plot: string | null;
+  genres: string[];
+  previewPics: string[];
+  previewVideo: string | null;
+  magnet: string | null;
+  url: string | null;
+  source: string | null;
+  detailLoaded: boolean;
+  fetchedAt: number;
+}
+
 export interface ScraperHealthInfo {
   ok: boolean;
   version: string;

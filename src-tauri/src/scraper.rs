@@ -20,7 +20,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::{now_ts, AppConfig, VideoMetadata};
+use crate::db::{now_ts, AppConfig, SeriesCatalogItem, VideoMetadata};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -562,6 +562,107 @@ where
         }
     }
     Ok(cancelled)
+}
+
+#[derive(Deserialize, Debug)]
+struct RawSeriesEntry {
+    number: String,
+    title: Option<String>,
+    cover_url: Option<String>,
+    cover_path: Option<String>,
+    release_date: Option<String>,
+    url: Option<String>,
+    source: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct RawSeriesEnvelope {
+    ok: bool,
+    #[serde(default)]
+    items: Vec<RawSeriesEntry>,
+    error: Option<String>,
+}
+
+/// Fetch all works belonging to a series by resolving its series page via seed local numbers.
+pub fn fetch_series_catalog(
+    config: &AppConfig,
+    series_name: &str,
+    seed_numbers: &[String],
+    covers_dir: &Path,
+) -> Result<Vec<SeriesCatalogItem>, String> {
+    let _ = std::fs::create_dir_all(covers_dir);
+    let mut cmd = build_base_command(config)?;
+    if let Some(ref proxy) = config.scraper_proxy {
+        let trimmed = proxy.trim();
+        if !trimmed.is_empty() {
+            cmd.args(["--proxy", trimmed]);
+        }
+    }
+    if let Some(ref cookie) = config.scraper_javdb_cookie {
+        let trimmed = cookie.trim();
+        if !trimmed.is_empty() {
+            cmd.args(["--javdb-cookie", trimmed]);
+        }
+    }
+    cmd.args(["--timeout", "18"]);
+    cmd.args(["--download-cover", &covers_dir.to_string_lossy()]);
+    cmd.args(["--fetch-series", series_name]);
+    let joined_seeds = seed_numbers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(",");
+    cmd.args(["--seed-numbers", &joined_seeds]);
+
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("无法启动系列抓取进程：{e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    let env: RawSeriesEnvelope = serde_json::from_str(trimmed).map_err(|_| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        format!(
+            "解析系列抓取结果失败：{}",
+            if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        )
+    })?;
+
+    if !env.ok {
+        return Err(env.error.unwrap_or_else(|| "未能获取该系列的作品列表".into()));
+    }
+
+    let ts = now_ts();
+    Ok(env
+        .items
+        .into_iter()
+        .map(|it| SeriesCatalogItem {
+            series_name: series_name.to_string(),
+            number: it.number.to_uppercase(),
+            title: it.title,
+            cover_path: it.cover_path,
+            cover_url: it.cover_url,
+            release_date: it.release_date,
+            actors: Vec::new(),
+            studio: None,
+            plot: None,
+            genres: Vec::new(),
+            preview_pics: Vec::new(),
+            preview_video: None,
+            magnet: None,
+            url: it.url,
+            source: it.source,
+            detail_loaded: false,
+            fetched_at: ts,
+        })
+        .collect())
 }
 
 #[cfg(test)]

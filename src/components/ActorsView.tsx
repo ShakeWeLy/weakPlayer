@@ -3,7 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { isPreviewVideo } from "../format";
 import Icon from "../icons";
 import MetadataBatchButton from "./MetadataBatchButton";
-import type { NavTarget, ScrapeBatchMode, ScrapeProgress, VideoItem, VideoMetadata, VideoReview } from "../types";
+import type { NavTarget, ScrapeBatchMode, ScrapeProgress, SeriesCatalogItem, VideoItem, VideoMetadata, VideoReview } from "../types";
 
 export interface CinemaHistoryItem {
   kind: "actor" | "studio" | "series";
@@ -22,6 +22,7 @@ type ActorSort = "count" | "rating" | "plays" | "name";
 interface PersistedActorsState {
   tab: BrowseTab;
   onlyFavActors: boolean;
+  onlyFavSeries: boolean;
   actorSort: ActorSort;
   query: string;
 }
@@ -30,6 +31,7 @@ function loadActorsState(): PersistedActorsState {
   const fallback: PersistedActorsState = {
     tab: "actors",
     onlyFavActors: false,
+    onlyFavSeries: false,
     actorSort: "count",
     query: "",
   };
@@ -40,6 +42,7 @@ function loadActorsState(): PersistedActorsState {
     return {
       tab: parsed.tab === "studios" || parsed.tab === "series" ? parsed.tab : "actors",
       onlyFavActors: Boolean(parsed.onlyFavActors),
+      onlyFavSeries: Boolean(parsed.onlyFavSeries),
       actorSort:
         parsed.actorSort === "rating" || parsed.actorSort === "plays" || parsed.actorSort === "name"
           ? parsed.actorSort
@@ -106,9 +109,13 @@ interface Props {
   metadataMap: Map<string, VideoMetadata>;
   reviews: Map<string, VideoReview>;
   favoriteActors: Set<string>;
+  favoriteSeries: Set<string>;
+  seriesCatalogMap: Map<string, SeriesCatalogItem[]>;
+  allLocalNumberKeys: Set<string>;
   scrapeProgress: ScrapeProgress | null;
   onNav: (target: NavTarget) => void;
   onToggleFavoriteActor: (name: string, favorite: boolean) => void;
+  onToggleFavoriteSeries: (name: string, favorite: boolean) => void;
   onRunBatch: (paths: string[], mode: ScrapeBatchMode) => void;
   onCancelScrape: () => void;
   onOpenSettings: () => void;
@@ -150,9 +157,13 @@ export default function ActorsView({
   metadataMap,
   reviews,
   favoriteActors,
+  favoriteSeries,
+  seriesCatalogMap,
+  allLocalNumberKeys,
   scrapeProgress,
   onNav,
   onToggleFavoriteActor,
+  onToggleFavoriteSeries,
   onRunBatch,
   onCancelScrape,
   onOpenSettings,
@@ -162,6 +173,7 @@ export default function ActorsView({
   const [tab, setTab] = useState<BrowseTab>(initialState.tab);
   const [query, setQuery] = useState(initialState.query);
   const [onlyFavActors, setOnlyFavActors] = useState(initialState.onlyFavActors);
+  const [onlyFavSeries, setOnlyFavSeries] = useState(initialState.onlyFavSeries);
   const [actorSort, setActorSort] = useState<ActorSort>(initialState.actorSort);
   const [history, setHistory] = useState<CinemaHistoryItem[]>(loadCinemaHistory);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -169,12 +181,12 @@ export default function ActorsView({
 
   useEffect(() => {
     try {
-      const state: PersistedActorsState = { tab, onlyFavActors, actorSort, query };
+      const state: PersistedActorsState = { tab, onlyFavActors, onlyFavSeries, actorSort, query };
       localStorage.setItem(ACTORS_STATE_KEY, JSON.stringify(state));
     } catch {
       // ignore
     }
-  }, [tab, onlyFavActors, actorSort, query]);
+  }, [tab, onlyFavActors, onlyFavSeries, actorSort, query]);
 
   // Restore exact per-tab scroll position synchronously on mount or tab switch
   useLayoutEffect(() => {
@@ -314,12 +326,23 @@ export default function ActorsView({
     () => (q ? studios.filter((s) => s.name.toLowerCase().includes(q)) : studios),
     [studios, q],
   );
-  const filteredSeries = useMemo(
-    () => (q ? seriesList.filter((s) => s.name.toLowerCase().includes(q)) : seriesList),
-    [seriesList, q],
-  );
+  const filteredSeries = useMemo(() => {
+    let list = seriesList;
+    if (onlyFavSeries) list = list.filter((s) => favoriteSeries.has(s.name));
+    if (q) list = list.filter((s) => s.name.toLowerCase().includes(q));
+    return [...list].sort((a, b) => {
+      const fa = favoriteSeries.has(a.name);
+      const fb = favoriteSeries.has(b.name);
+      if (fa !== fb) return fa ? -1 : 1;
+      return b.count - a.count || a.name.localeCompare(b.name, "zh-CN");
+    });
+  }, [seriesList, onlyFavSeries, favoriteSeries, q]);
 
   const favActorCount = useMemo(() => actors.filter((a) => a.favorite).length, [actors]);
+  const favSeriesCount = useMemo(
+    () => seriesList.filter((s) => favoriteSeries.has(s.name)).length,
+    [seriesList, favoriteSeries],
+  );
 
   return (
     <main className="library-main">
@@ -390,6 +413,17 @@ export default function ActorsView({
                 <option value="name">按姓名</option>
               </select>
             </>
+          )}
+
+          {tab === "series" && seriesList.length > 0 && (
+            <button
+              className={`chip-toggle ${onlyFavSeries ? "active" : ""}`}
+              onClick={() => setOnlyFavSeries((v) => !v)}
+              title="仅显示已收藏置顶的系列"
+            >
+              <Icon name={onlyFavSeries ? "heartFill" : "heart"} size={13} />
+              收藏 ({favSeriesCount})
+            </button>
           )}
 
           <MetadataBatchButton
@@ -533,30 +567,70 @@ export default function ActorsView({
               ))}
             </div>
           )
+        ) : tab === "series" && filteredSeries.length === 0 ? (
+          <div className="empty-state">
+            <h2>{onlyFavSeries ? "还没有收藏的系列" : "没有匹配的系列"}</h2>
+            <p>{onlyFavSeries ? "点击系列卡片右上角心形按钮即可收藏并置顶常追系列。" : "换一个关键词试试。"}</p>
+          </div>
         ) : (
           <div className="cinema-group-grid">
-            {(tab === "studios" ? filteredStudios : filteredSeries).map((g) => (
-              <article
-                key={g.name}
-                className="cinema-group-card"
-                onClick={() => openEntity(tab === "studios" ? "studio" : "series", g.name)}
-              >
-                <div className="cinema-group-cover">
-                  {g.cover ? (
-                    <img src={g.cover} alt={g.name} loading="lazy" />
-                  ) : (
-                    <div className="poster-placeholder">
-                      <Icon name="film" size={26} />
-                    </div>
+            {(tab === "studios" ? filteredStudios : filteredSeries).map((g) => {
+              const isSeriesTab = tab === "series";
+              const isFavSeries = isSeriesTab && favoriteSeries.has(g.name);
+              const catalog = isSeriesTab ? (seriesCatalogMap.get(g.name) ?? []) : [];
+              const missingCnt =
+                catalog.length > 0
+                  ? catalog.filter(
+                      (c) => !allLocalNumberKeys.has(c.number.replace(/[^A-Za-z0-9]/g, "").toUpperCase()),
+                    ).length
+                  : null;
+              return (
+                <article
+                  key={g.name}
+                  className={`cinema-group-card ${isFavSeries ? "is-fav" : ""}`}
+                  onClick={() => openEntity(isSeriesTab ? "series" : "studio", g.name)}
+                >
+                  {isSeriesTab && (
+                    <button
+                      type="button"
+                      className={`actor-fav-btn ${isFavSeries ? "active" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleFavoriteSeries(g.name, !isFavSeries);
+                      }}
+                      title={isFavSeries ? "取消收藏此系列" : "收藏并置顶此系列"}
+                    >
+                      <Icon name={isFavSeries ? "heartFill" : "heart"} size={14} />
+                    </button>
                   )}
-                  <span className="duration-pill">{g.count} 部</span>
-                </div>
-                <div className="cinema-group-body">
-                  <strong title={g.name}>{g.name}</strong>
-                  <small>已看 {g.watched} / {g.count}</small>
-                </div>
-              </article>
-            ))}
+                  <div className="cinema-group-cover">
+                    {g.cover ? (
+                      <img src={g.cover} alt={g.name} loading="lazy" />
+                    ) : (
+                      <div className="poster-placeholder">
+                        <Icon name="film" size={26} />
+                      </div>
+                    )}
+                    {missingCnt !== null ? (
+                      <span className={`duration-pill ${missingCnt === 0 ? "complete-pill" : ""}`}>
+                        {missingCnt === 0
+                          ? `已集齐 ${catalog.length} 部`
+                          : `收录 ${catalog.length - missingCnt} / ${catalog.length}`}
+                      </span>
+                    ) : (
+                      <span className="duration-pill">{g.count} 部</span>
+                    )}
+                  </div>
+                  <div className="cinema-group-body">
+                    <strong title={g.name}>{g.name}</strong>
+                    <small>
+                      已看 {g.watched} / {g.count}
+                      {missingCnt !== null && missingCnt > 0 ? ` · 缺 ${missingCnt} 部` : ""}
+                    </small>
+                  </div>
+                </article>
+              );
+            })}
           </div>
         )}
       </div>
