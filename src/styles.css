@@ -5921,3 +5921,77 @@ body.is-pointer-dragging * {
   color: #fff;
   border-color: var(--purple);
 }
+
+/* ---------- ActorsView Recent Browse History Strip ---------- */
+
+.cinema-history-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.cinema-history-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.cinema-history-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.cinema-history-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.cinema-history-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.cinema-history-chip:hover {
+  background: var(--accent-soft);
+  border-color: rgba(135, 109, 224, 0.35);
+  color: var(--purple);
+}
+
+.cinema-history-chip em {
+  font-style: normal;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--purple);
+  font-weight: 600;
+}
+
+.cinema-history-chip span {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

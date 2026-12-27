@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import ActorsView from "./components/ActorsView";
+import ActorsView, { recordCinemaHistory } from "./components/ActorsView";
 import CalendarView from "./components/CalendarView";
 import ContextMenu, { type MenuEntry } from "./components/ContextMenu";
 import DiaryView from "./components/DiaryView";
@@ -174,15 +174,57 @@ export default function App() {
       return [];
     }
   });
-  const [nav, setNav] = useState<NavTarget>({ kind: "home" });
+  const [nav, setNav] = useState<NavTarget>(() => {
+    try {
+      const raw = localStorage.getItem("weakplayer_last_nav");
+      if (raw) {
+        const parsed = JSON.parse(raw) as NavTarget;
+        if (parsed && typeof parsed.kind === "string") return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return { kind: "home" };
+  });
   const [search, setSearch] = useState("");
   const [formatFilter, setFormatFilter] = useState("");
   const [resFilter, setResFilter] = useState("");
-  const [durationFilter, setDurationFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [ratingFilter, setRatingFilter] = useState("");
+  const [durationFilter, setDurationFilter] = useState(() => {
+    try {
+      return localStorage.getItem("weakplayer_filter_duration") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [statusFilter, setStatusFilter] = useState(() => {
+    try {
+      return localStorage.getItem("weakplayer_filter_status") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [ratingFilter, setRatingFilter] = useState(() => {
+    try {
+      return localStorage.getItem("weakplayer_filter_rating") ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [tagFilter, setTagFilter] = useState("");
-  const [sort, setSort] = useState<SortState>({ key: "title", asc: true });
+  const [sort, setSort] = useState<SortState>(() => {
+    try {
+      const raw = localStorage.getItem("weakplayer_library_sort");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<SortState>;
+        if (typeof parsed.key === "string" && typeof parsed.asc === "boolean") {
+          return { key: parsed.key as SortState["key"], asc: parsed.asc };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { key: "title", asc: true };
+  });
   const [scanning, setScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState<ScanProgress | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -228,6 +270,29 @@ export default function App() {
       // ignore
     }
   }, [sidebarCollapsed]);
+
+  // Persist current navigation selection & library filter/sort selections
+  useEffect(() => {
+    try {
+      localStorage.setItem("weakplayer_last_nav", JSON.stringify(nav));
+    } catch {
+      // ignore
+    }
+    if (nav.kind === "actor" || nav.kind === "studio" || nav.kind === "series") {
+      recordCinemaHistory(nav.kind, nav.name);
+    }
+  }, [nav]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("weakplayer_library_sort", JSON.stringify(sort));
+      localStorage.setItem("weakplayer_filter_duration", durationFilter);
+      localStorage.setItem("weakplayer_filter_status", statusFilter);
+      localStorage.setItem("weakplayer_filter_rating", ratingFilter);
+    } catch {
+      // ignore
+    }
+  }, [sort, durationFilter, statusFilter, ratingFilter]);
 
   // Cmd+\ / Ctrl+\ toggles sidebar minimize
   useEffect(() => {

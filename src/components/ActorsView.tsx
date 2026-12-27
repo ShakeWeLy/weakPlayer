@@ -1,9 +1,105 @@
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { isPreviewVideo } from "../format";
 import Icon from "../icons";
 import MetadataBatchButton from "./MetadataBatchButton";
 import type { NavTarget, ScrapeBatchMode, ScrapeProgress, VideoItem, VideoMetadata, VideoReview } from "../types";
+
+export interface CinemaHistoryItem {
+  kind: "actor" | "studio" | "series";
+  name: string;
+  visitedAt: number;
+}
+
+const ACTORS_STATE_KEY = "weakplayer_actors_view_state";
+const ACTORS_SCROLL_KEY = "weakplayer_actors_scroll_map";
+const ACTORS_HISTORY_KEY = "weakplayer_actors_history";
+const MAX_HISTORY_ITEMS = 16;
+
+type BrowseTab = "actors" | "studios" | "series";
+type ActorSort = "count" | "rating" | "plays" | "name";
+
+interface PersistedActorsState {
+  tab: BrowseTab;
+  onlyFavActors: boolean;
+  actorSort: ActorSort;
+  query: string;
+}
+
+function loadActorsState(): PersistedActorsState {
+  const fallback: PersistedActorsState = {
+    tab: "actors",
+    onlyFavActors: false,
+    actorSort: "count",
+    query: "",
+  };
+  try {
+    const raw = localStorage.getItem(ACTORS_STATE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedActorsState>;
+    return {
+      tab: parsed.tab === "studios" || parsed.tab === "series" ? parsed.tab : "actors",
+      onlyFavActors: Boolean(parsed.onlyFavActors),
+      actorSort:
+        parsed.actorSort === "rating" || parsed.actorSort === "plays" || parsed.actorSort === "name"
+          ? parsed.actorSort
+          : "count",
+      query: typeof parsed.query === "string" ? parsed.query : "",
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function loadScrollMap(): Record<BrowseTab, number> {
+  const fallback: Record<BrowseTab, number> = { actors: 0, studios: 0, series: 0 };
+  try {
+    const raw = localStorage.getItem(ACTORS_SCROLL_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<Record<BrowseTab, number>>;
+    return {
+      actors: typeof parsed.actors === "number" && parsed.actors > 0 ? parsed.actors : 0,
+      studios: typeof parsed.studios === "number" && parsed.studios > 0 ? parsed.studios : 0,
+      series: typeof parsed.series === "number" && parsed.series > 0 ? parsed.series : 0,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function loadCinemaHistory(): CinemaHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(ACTORS_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is CinemaHistoryItem =>
+        x &&
+        (x.kind === "actor" || x.kind === "studio" || x.kind === "series") &&
+        typeof x.name === "string" &&
+        x.name.trim().length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function recordCinemaHistory(kind: "actor" | "studio" | "series", name: string): CinemaHistoryItem[] {
+  const trimmed = name.trim();
+  if (!trimmed) return loadCinemaHistory();
+  const prev = loadCinemaHistory().filter((item) => !(item.kind === kind && item.name === trimmed));
+  const next: CinemaHistoryItem[] = [
+    { kind, name: trimmed, visitedAt: Date.now() },
+    ...prev,
+  ].slice(0, MAX_HISTORY_ITEMS);
+  try {
+    localStorage.setItem(ACTORS_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
 
 interface Props {
   videos: VideoItem[];
@@ -17,9 +113,6 @@ interface Props {
   onCancelScrape: () => void;
   onOpenSettings: () => void;
 }
-
-type BrowseTab = "actors" | "studios" | "series";
-type ActorSort = "count" | "rating" | "plays" | "name";
 
 interface ActorSummary {
   name: string;
@@ -40,6 +133,12 @@ interface GroupSummary {
   cover: string | null;
 }
 
+const HISTORY_KIND_LABEL: Record<CinemaHistoryItem["kind"], string> = {
+  actor: "演员",
+  studio: "片商",
+  series: "系列",
+};
+
 function resolveImg(raw: string | null | undefined): string | null {
   if (!raw) return null;
   if (raw.startsWith("http://") || raw.startsWith("https://")) return raw;
@@ -59,10 +158,53 @@ export default function ActorsView({
   onOpenSettings,
 }: Props) {
   const batchRunning = Boolean(scrapeProgress?.running);
-  const [tab, setTab] = useState<BrowseTab>("actors");
-  const [query, setQuery] = useState("");
-  const [onlyFavActors, setOnlyFavActors] = useState(false);
-  const [actorSort, setActorSort] = useState<ActorSort>("count");
+  const initialState = useMemo(() => loadActorsState(), []);
+  const [tab, setTab] = useState<BrowseTab>(initialState.tab);
+  const [query, setQuery] = useState(initialState.query);
+  const [onlyFavActors, setOnlyFavActors] = useState(initialState.onlyFavActors);
+  const [actorSort, setActorSort] = useState<ActorSort>(initialState.actorSort);
+  const [history, setHistory] = useState<CinemaHistoryItem[]>(loadCinemaHistory);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollMapRef = useRef<Record<BrowseTab, number>>(loadScrollMap());
+
+  useEffect(() => {
+    try {
+      const state: PersistedActorsState = { tab, onlyFavActors, actorSort, query };
+      localStorage.setItem(ACTORS_STATE_KEY, JSON.stringify(state));
+    } catch {
+      // ignore
+    }
+  }, [tab, onlyFavActors, actorSort, query]);
+
+  // Restore exact per-tab scroll position synchronously on mount or tab switch
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = scrollMapRef.current[tab] ?? 0;
+  }, [tab]);
+
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    scrollMapRef.current[tab] = Math.round(e.currentTarget.scrollTop);
+    try {
+      localStorage.setItem(ACTORS_SCROLL_KEY, JSON.stringify(scrollMapRef.current));
+    } catch {
+      // ignore
+    }
+  };
+
+  const openEntity = (kind: "actor" | "studio" | "series", name: string) => {
+    setHistory(recordCinemaHistory(kind, name));
+    onNav({ kind, name });
+  };
+
+  const clearHistory = () => {
+    setHistory([]);
+    try {
+      localStorage.removeItem(ACTORS_HISTORY_KEY);
+    } catch {
+      // ignore
+    }
+  };
 
   const { actors, studios, seriesList, scrapedCount } = useMemo(() => {
     const actorMap = new Map<string, ActorSummary & { ratingSum: number }>();
@@ -265,7 +407,38 @@ export default function ActorsView({
         </div>
       </header>
 
-      <div className="library-content">
+      <div className="library-content" ref={scrollRef} onScroll={handleScroll}>
+        {scrapedCount > 0 && history.length > 0 && (
+          <div className="cinema-history-bar">
+            <span className="cinema-history-label">
+              <Icon name="clock" size={12} />
+              最近浏览
+            </span>
+            <div className="cinema-history-chips">
+              {history.map((item) => (
+                <button
+                  key={`${item.kind}:${item.name}`}
+                  type="button"
+                  className="cinema-history-chip"
+                  onClick={() => openEntity(item.kind, item.name)}
+                  title={`${HISTORY_KIND_LABEL[item.kind]} · ${item.name}`}
+                >
+                  <em>{HISTORY_KIND_LABEL[item.kind]}</em>
+                  <span>{item.name}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={clearHistory}
+              title="清空最近浏览记录"
+            >
+              清空
+            </button>
+          </div>
+        )}
+
         {scrapedCount === 0 ? (
           <div className="empty-state">
             <div className="empty-orb">
@@ -313,7 +486,7 @@ export default function ActorsView({
                 <article
                   key={actor.name}
                   className={`actor-card ${actor.favorite ? "is-fav" : ""}`}
-                  onClick={() => onNav({ kind: "actor", name: actor.name })}
+                  onClick={() => openEntity("actor", actor.name)}
                 >
                   <button
                     type="button"
@@ -366,13 +539,7 @@ export default function ActorsView({
               <article
                 key={g.name}
                 className="cinema-group-card"
-                onClick={() =>
-                  onNav(
-                    tab === "studios"
-                      ? { kind: "studio", name: g.name }
-                      : { kind: "series", name: g.name },
-                  )
-                }
+                onClick={() => openEntity(tab === "studios" ? "studio" : "series", g.name)}
               >
                 <div className="cinema-group-cover">
                   {g.cover ? (
