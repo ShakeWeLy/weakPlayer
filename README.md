@@ -77,7 +77,7 @@ cd scraper
 ```
 
 - **Windows**：若存在 `scraper/dist/jav-scraper.exe`（或设置 `JAV_SCRAPER_EXE`），`scripts/prepare-windows-bundle-deps.mjs` 会自动将其一起打进安装包 `bin\` 目录。
-- **macOS**：将 `scraper/dist/jav-scraper` 作为第三个参数传给 `scripts/bundle_macos_zero_deps.py` 即可自动内嵌并签名。
+- **macOS**：若存在 `scraper/dist/jav-scraper`（或设置 `JAV_SCRAPER_BIN`），`npm run build:mac` 会自动内嵌并签名进 `.app` 与 `.dmg`。
 
 ### Windows 安装包（内置 libmpv / ffmpeg / 可选 jav-scraper）
 
@@ -94,11 +94,7 @@ FFMPEG_DIR="C:/path/to/ffmpeg/bin" npm run tauri build
 ### macOS 零依赖独立打包
 
 ```bash
-npm run tauri build -- --bundles app
-python3 scripts/bundle_macos_zero_deps.py \
-  src-tauri/target/release/bundle/macos/weakPlayer.app \
-  "$CONDA_PREFIX" \
-  /path/to/jav-scraper
+npm run build:mac
 ```
 
-打包脚本会自动内嵌 `libmpv`、`ffmpeg`、`ffprobe` 及所有递归动态库和可选 `jav-scraper` sidecar，重写 `@loader_path`、校验零外部依赖并执行 ad-hoc 签名与纯净环境自检。
+一条命令自动完成前端/Rust 编译、内嵌 `libmpv` / `ffmpeg` / `ffprobe` 及所有递归动态库、自动检测并内嵌 `scraper/dist/jav-scraper`、重写 `@loader_path`、校验零外部依赖、ad-hoc 签名、纯净环境自检并输出 `release/weakPlayer_<version>_<arch>.dmg`。

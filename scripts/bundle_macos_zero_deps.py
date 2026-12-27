@@ -291,11 +291,124 @@ def bundle_app(app_path: Path, env_prefix: Path, sidecar_path: Path | None = Non
         probe_bin.unlink(missing_ok=True)
 
 
+def detect_default_prefix() -> Path:
+    candidates: list[Path] = []
+    env_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if env_prefix:
+        candidates.append(Path(env_prefix))
+    ff = shutil.which("ffmpeg")
+    if ff:
+        candidates.append(Path(ff).resolve().parent.parent)
+    home = Path.home()
+    for rel in (
+        "miniforge3/envs/weakplayer",
+        "miniforge3/envs/weakmusic",
+        "miniconda3/envs/weakplayer",
+        "miniconda3/envs/weakmusic",
+        "anaconda3/envs/weakplayer",
+        "anaconda3/envs/weakmusic",
+    ):
+        candidates.append(home / rel)
+    candidates.extend([Path("/opt/homebrew"), Path("/usr/local")])
+
+    for c in candidates:
+        if (
+            (c / "lib" / "libmpv.2.dylib").is_file()
+            and (c / "bin" / "ffmpeg").is_file()
+            and (c / "bin" / "ffprobe").is_file()
+        ):
+            return c.resolve()
+    return (Path(env_prefix) if env_prefix else (home / "miniforge3/envs/weakmusic")).resolve()
+
+
+def detect_default_sidecar(repo_root: Path) -> Path | None:
+    candidates: list[Path] = []
+    env_bin = os.environ.get("JAV_SCRAPER_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.append(repo_root / "scraper" / "dist" / "jav-scraper")
+    candidates.append(repo_root.parent / "weakJavaMetadata" / "dist" / "jav-scraper")
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
+def create_dmg(app_path: Path, dmg_path: Path) -> None:
+    dmg_path.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(f"/tmp/weakplayer_dmg_stage_{os.getpid()}")
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        run(["ditto", str(app_path), str(stage / app_path.name)])
+        os.symlink("/Applications", stage / "Applications")
+        run(
+            [
+                "hdiutil",
+                "create",
+                "-volname",
+                "weakPlayer",
+                "-srcfolder",
+                str(stage),
+                "-ov",
+                "-format",
+                "UDZO",
+                str(dmg_path),
+            ]
+        )
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    size_mb = dmg_path.stat().st_size / (1024 * 1024)
+    print(f"[zero-deps] DMG 已生成：{dmg_path} ({size_mb:.1f} MB)")
+
+
+def default_dmg_path(repo_root: Path) -> Path:
+    import json
+    import platform
+
+    version = "0.1.0"
+    pkg = repo_root / "package.json"
+    if pkg.is_file():
+        try:
+            version = json.loads(pkg.read_text(encoding="utf-8")).get("version", version)
+        except Exception:
+            pass
+    mach = platform.machine().lower()
+    arch = "aarch64" if mach in ("arm64", "aarch64") else mach
+    return repo_root / "release" / f"weakPlayer_{version}_{arch}.dmg"
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("Usage: bundle_macos_zero_deps.py <path/to/weakPlayer.app> [conda_env_prefix] [jav_scraper_sidecar]")
-    app = Path(sys.argv[1]).resolve()
-    default_prefix = Path(os.environ.get("CONDA_PREFIX") or (Path.home() / "miniforge3/envs/weakmusic"))
-    prefix = Path(sys.argv[2]).resolve() if len(sys.argv) >= 3 else default_prefix.resolve()
-    sidecar = Path(sys.argv[3]).resolve() if len(sys.argv) >= 4 else None
+    raw_args = sys.argv[1:]
+    make_dmg = False
+    custom_dmg: Path | None = None
+    positional: list[str] = []
+    i = 0
+    while i < len(raw_args):
+        arg = raw_args[i]
+        if arg == "--dmg":
+            make_dmg = True
+            if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("-"):
+                custom_dmg = Path(raw_args[i + 1]).resolve()
+                i += 2
+                continue
+        else:
+            positional.append(arg)
+        i += 1
+
+    if not positional:
+        raise SystemExit(
+            "Usage: bundle_macos_zero_deps.py <path/to/weakPlayer.app> [conda_env_prefix] [jav_scraper_sidecar] [--dmg [out.dmg]]"
+        )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    app = Path(positional[0]).resolve()
+    prefix = Path(positional[1]).resolve() if len(positional) >= 2 else detect_default_prefix()
+    sidecar = Path(positional[2]).resolve() if len(positional) >= 3 else detect_default_sidecar(repo_root)
+    print(f"[zero-deps] 依赖环境前缀：{prefix}")
+    if sidecar is None:
+        print("[zero-deps] 未检测到 scraper/dist/jav-scraper，跳过内嵌独立刮削 sidecar（仍支持源码目录自动发现）")
     bundle_app(app, prefix, sidecar)
+    if make_dmg:
+        dmg_out = custom_dmg or default_dmg_path(repo_root)
+        create_dmg(app, dmg_out)
