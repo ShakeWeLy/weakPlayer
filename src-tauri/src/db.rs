@@ -296,6 +296,65 @@ pub fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_bare_drive(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Trim trailing separators from a media root, except that a Windows drive root keeps
+/// its backslash: bare `H:` is drive-relative (resolves against that drive's current
+/// directory), so joining it yields `H:file` instead of `H:\file`.
+pub fn normalize_root_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return trimmed.chars().next().map(String::from).unwrap_or_default();
+    }
+    if is_bare_drive(stripped) {
+        return format!("{stripped}\\");
+    }
+    stripped.to_string()
+}
+
+fn join_root(root: &str, sep: &str, rel: &str) -> String {
+    if root.ends_with(['/', '\\']) {
+        format!("{root}{rel}")
+    } else {
+        format!("{root}{sep}{rel}")
+    }
+}
+
+/// Rewrite drive-relative paths (`H:foo\bar.mp4`) produced by scanning a bare `H:` root
+/// into absolute `H:\foo\bar.mp4`, so videos re-link to metadata, reviews and history.
+fn repair_drive_relative_paths(conn: &mut Connection) -> rusqlite::Result<()> {
+    const DRIVE_RELATIVE: &str = "GLOB '[A-Za-z]:[^\\/]*'";
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE OR IGNORE media_roots SET path = path || '\\' WHERE path GLOB '[A-Za-z]:'",
+        [],
+    )?;
+    for (table, col) in [
+        ("videos", "path"),
+        ("video_metadata", "video_path"),
+        ("video_reviews", "video_path"),
+        ("playlist_items", "video_path"),
+        ("watch_sessions", "video_path"),
+        ("bookmarks", "video_path"),
+        ("screenshots", "video_path"),
+    ] {
+        tx.execute(
+            &format!(
+                "UPDATE OR IGNORE {table} SET {col} = substr({col}, 1, 2) || '\\' || substr({col}, 3) \
+                 WHERE {col} {DRIVE_RELATIVE}"
+            ),
+            [],
+        )?;
+        // Rows still drive-relative collided with an existing absolute row (the original record); drop the duplicate.
+        tx.execute(&format!("DELETE FROM {table} WHERE {col} {DRIVE_RELATIVE}"), [])?;
+    }
+    tx.commit()
+}
+
 pub fn is_virtual_root_path(path: &str) -> bool {
     path.starts_with("virtual://")
 }
@@ -546,6 +605,9 @@ impl Database {
         )
         .map_err(|e| format!("初始化数据库索引失败：{e}"))?;
 
+        let mut conn = conn;
+        repair_drive_relative_paths(&mut conn).map_err(|e| format!("修复盘符根目录路径失败：{e}"))?;
+
         let db = Self { conn };
         let _ = db.ensure_watch_later_playlist();
         Ok(db)
@@ -674,6 +736,8 @@ impl Database {
     }
 
     pub fn add_root(&self, path: &str, name: Option<&str>) -> Result<MediaRoot, String> {
+        let normalized = normalize_root_path(path);
+        let path = normalized.as_str();
         let canonical = Path::new(path);
         if !canonical.is_dir() {
             return Err(format!("目录不存在：{path}"));
@@ -718,7 +782,8 @@ impl Database {
     /// migrating across macOS `/Volumes/music` <-> Windows `E:\`), atomically re-binding
     /// all videos, metadata, reviews, watch sessions, bookmarks, playlists, and screenshots.
     pub fn relocate_root(&mut self, root_id: i64, new_root_path: &str) -> Result<usize, String> {
-        let new_trimmed = new_root_path.trim().trim_end_matches(['/', '\\']);
+        let new_normalized = normalize_root_path(new_root_path);
+        let new_trimmed = new_normalized.as_str();
         if new_trimmed.is_empty() {
             return Err("目标目录路径不能为空".into());
         }
@@ -748,7 +813,7 @@ impl Database {
             } else {
                 rel.to_string()
             };
-            Some(format!("{new_trimmed}{target_sep}{rel_converted}"))
+            Some(join_root(new_trimmed, target_sep, &rel_converted))
         };
 
         // Collect all videos belonging to this root (including rel_dir & filename for symlink/case-safe fallback)
@@ -781,14 +846,14 @@ impl Database {
             let new_vp = remap_path(&old_vp).unwrap_or_else(|| {
                 let rel_clean = rel_dir.trim_matches(['/', '\\']);
                 if rel_clean.is_empty() {
-                    format!("{new_trimmed}{target_sep}{filename}")
+                    join_root(new_trimmed, target_sep, &filename)
                 } else {
                     let rel_conv = if is_windows_target {
                         rel_clean.replace('/', "\\")
                     } else {
                         rel_clean.replace('\\', "/")
                     };
-                    format!("{new_trimmed}{target_sep}{rel_conv}{target_sep}{filename}")
+                    join_root(new_trimmed, target_sep, &format!("{rel_conv}{target_sep}{filename}"))
                 }
             });
             if new_vp == old_vp {
@@ -3392,6 +3457,63 @@ fn map_review_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VideoReview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_root_paths_stay_absolute() {
+        assert_eq!(normalize_root_path(r"H:\"), r"H:\");
+        assert_eq!(normalize_root_path("H:"), r"H:\");
+        assert_eq!(normalize_root_path(r"G:\dm\"), r"G:\dm");
+        assert_eq!(normalize_root_path("/Volumes/music/"), "/Volumes/music");
+        assert_eq!(normalize_root_path("/"), "/");
+
+        let tmp = std::env::temp_dir().join(format!("weakplayer-drive-root-{}.sqlite", now_ts()));
+        {
+            let db = Database::open(&tmp).expect("open db");
+            // State produced by older builds: bare `H:` root, rescanned videos drive-relative,
+            // metadata/reviews/history still keyed by the absolute path from relocation.
+            let c = &db.conn;
+            c.execute(
+                "INSERT INTO media_roots (id, name, path, created_at) VALUES (1, 'H', 'H:', 0)",
+                [],
+            )
+            .unwrap();
+            for p in [r"H:dir\a.mp4", r"H:b.mp4", r"H:\b.mp4"] {
+                c.execute(
+                    "INSERT INTO videos (path, root_id, rel_dir, filename, title, ext, added_at)
+                     VALUES (?1, 1, '', 'x', 'x', 'MP4', 0)",
+                    params![p],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO video_metadata (video_path, number) VALUES (?1, 'ABP-123')",
+                params![r"H:\dir\a.mp4"],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO watch_sessions (video_path, video_title, started_at, ended_at, watch_date, start_pos, end_pos, watched_seconds)
+                 VALUES (?1, 'a', 0, 0, '2026-12-27', 0, 0, 0)",
+                params![r"H:dir\a.mp4"],
+            )
+            .ok();
+        }
+
+        let mut db = Database::open(&tmp).expect("reopen repairs paths");
+        assert_eq!(db.list_roots().unwrap()[0].path, r"H:\");
+        let mut paths: Vec<String> = db.list_videos().unwrap().into_iter().map(|v| v.path).collect();
+        paths.sort();
+        assert_eq!(paths, vec![r"H:\b.mp4".to_string(), r"H:\dir\a.mp4".to_string()]);
+        assert!(db.get_metadata(r"H:\dir\a.mp4").unwrap().is_some());
+
+        db.relocate_root(1, r"E:\").expect("relocate to drive root");
+        assert_eq!(db.list_roots().unwrap()[0].path, r"E:\");
+        assert!(db.get_video(r"E:\dir\a.mp4").unwrap().is_some());
+        assert!(db.get_metadata(r"E:\dir\a.mp4").unwrap().is_some());
+        assert!(db.get_video(r"E:\b.mp4").unwrap().is_some());
+
+        drop(db);
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     fn playlists_custom_titles_and_track_prefs_work() {
